@@ -192,6 +192,51 @@ Four failures worth remembering, each one cost a CI run:
   libraries into the cross build (that is how the runner's `zstd.h` got in).
   Scope `PKG_CONFIG_LIBDIR` to an empty dir; the NDK ships no `.pc` files.
 
+### 2d. Turnip without root: app-scoped driver (implemented in the probe)
+
+Swapping the system ICD works, but it applies to *every* Vulkan app on the phone
+(games included). The same result inside one process needs no root at all:
+
+1. **Ship the driver in the APK.** `libvulkan_turnip.so` goes into
+   `android/app/src/main/jniLibs/arm64-v8a/` (downloaded from the `turnip`
+   release in CI, not committed). PackageManager installs it into
+   `nativeLibraryDir`, and `android:extractNativeLibs="true"` +
+   `useLegacyPackaging` guarantee a real file exists there — Android 10+ forbids
+   `dlopen()` of executables from the writable data directory, so "extract the
+   .so to `filesDir` at runtime" is not an option.
+2. **Find that directory without JNI:** `dladdr()` on a function in our own
+   `libmain.so` returns its own path, and the directory of that path *is*
+   `nativeLibraryDir`. No package name, no JNI, reusable by the Blender app.
+3. **ICD manifest at runtime.** A JSON manifest (a *data* file, so the data dir is
+   allowed) is written with an absolute `library_path` to the bundled driver.
+4. **Tell the loader before the first Vulkan call:** `VK_DRIVER_FILES` and
+   `VK_ICD_FILENAMES` are set, then `vkCreateInstance` runs.
+
+The probe logs the whole chain and ends with a verdict that separates the two
+possible failures:
+
+```
+turnip: bundled driver: /data/app/.../lib/arm64/libvulkan_turnip.so
+turnip: dlopen OK | vk_icdNegotiateLoaderICDInterfaceVersion present
+turnip: ICD manifest written: /data/user/0/org.blender.android/files/turnip/turnip_icd.json
+turnip: VK_DRIVER_FILES/VK_ICD_FILENAMES -> .../turnip_icd.json
+[0] driver: name="..." id=... (Mesa Turnip=...)
+Turnip active in this process: YES|NO
+```
+
+- `YES` → the app-scoped path works end to end; the Magisk module becomes an
+  optional fallback and the Blender app just reuses this helper.
+- `NO` **with** the `turnip:` lines → the Android 13 loader ignored both
+  variables (the documented behaviour of the AOSP loader, which only walks
+  `hw_get_module("vulkan")`). The fix is then a *private* Vulkan loader built from
+  `KhronosGroup/Vulkan-Loader` and shipped as the APK's own `libvulkan.so`, which
+  does honour the variables and only affects our process.
+- `NO` **without** them → the driver was not bundled (CI warning) or failed to
+  `dlopen`; the log line says which.
+
+Important when testing: disable the `turnip` Magisk module first and reboot,
+otherwise the system ICD *is* Turnip and `YES` proves nothing.
+
 ## 3. Milestones
 
 ### M0 — trustworthy build pipeline (done in this branch)
