@@ -120,6 +120,29 @@ jobs:
           key: gradle-${{ hashFiles('android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-
 
+      # The app-scoped Turnip driver, shipped *inside* the APK as a JNI library so
+      # PackageManager installs it into nativeLibraryDir — the one place an app is
+      # allowed to dlopen() code from on Android 10+. Fetched from the `turnip`
+      # release built by turnip.yml rather than committed (2.8 MB binary, and
+      # .gitignore already keeps jniLibs out of the repo).
+      - name: Bundle Turnip (Mesa) driver
+        run: |
+          set -e
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          URL="https://github.com/${{ github.repository }}/releases/download/turnip/turnip-aarch64.tar.gz"
+          if curl -fL --retry 3 --retry-delay 5 -o /tmp/turnip-driver.tar.gz "$URL"; then
+            mkdir -p /tmp/turnip-driver
+            tar -xzf /tmp/turnip-driver.tar.gz -C /tmp/turnip-driver
+            cp /tmp/turnip-driver/vulkan.turnip.so \
+               android/app/src/main/jniLibs/arm64-v8a/libvulkan_turnip.so
+            sha256sum android/app/src/main/jniLibs/arm64-v8a/libvulkan_turnip.so
+            echo "::notice::Bundled Turnip from ${URL}"
+          else
+            # Not fatal on purpose: the probe logs "not bundled" and keeps using
+            # the system driver, so a missing driver must not mask real breakage.
+            echo "::warning::Turnip driver asset unavailable (${URL}); building without it"
+          fi
+
       - name: Build M1 probe APK
         working-directory: android
         env:
@@ -164,17 +187,34 @@ jobs:
           body: |
             Probe APK for milestone M1: SDL3 + EGL/GLES surface path, no Blender yet.
 
-            Install on a rooted device (no adb needed):
+            **This build bundles the Turnip (Mesa) Vulkan driver inside the APK and
+            tries to use it for this process only** — no root, no Magisk module, no
+            reboot, and no change to the driver other apps (games) use. The log
+            reports whether the Android Vulkan loader honoured the request:
+
+            ```
+            turnip: bundled driver: /data/app/.../lib/arm64/libvulkan_turnip.so
+            turnip: dlopen OK | vk_icdNegotiateLoaderICDInterfaceVersion present
+            [0] driver: name="..." id=... (Mesa Turnip=...)
+            Turnip active in this process: YES|NO
+            ```
+
+            Install (no adb): download this APK and open it, then tap the launcher
+            icon. Or from a root shell:
 
             ```sh
             su -c 'pm install -r /sdcard/Download/blender-android-m1-probe.apk'
-            su -c 'am start -n org.blender.android/.BlenderActivity'
-            su -c 'logcat -s blender-probe'
+            ```
+            `am start` under `su` fails on MIUI 14 — tap the icon instead, then:
+
+            ```sh
+            su -c 'logcat -d -s blender-probe' | tail -30
             ```
 
-            The app clears the screen to an animated colour and logs `EGL`,
-            `GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`, `GLSL_VERSION` and the fps.
-            Send those lines back — they decide the GL (Zink) vs Vulkan route.
+            Please report the `turnip:` lines, the `[0] ...` device lines and the
+            two verdict lines (`Blender Vulkan backend usable here`,
+            `Turnip active in this process`) — plus whether the fps log keeps
+            running after backgrounding the app.
           files: dist/blender-android-m1-probe.apk
 
       - name: Upload M1 APK

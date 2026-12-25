@@ -34,6 +34,7 @@ target_link_libraries(main PRIVATE
   vulkan   # NDK ships libvulkan.so; used for the capability report
   android
   log
+  dl       # dladdr() for nativeLibraryDir, dlopen() to validate the bundled ICD
 )
 
 # Keep the symbol visibility simple: SDLActivity resolves `SDL_main` by dlsym.

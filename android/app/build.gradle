@@ -75,6 +75,17 @@ android {
 
     // Native libs are extracted on install (see android:extractNativeLibs in the
     // manifest) so SDLActivity's System.loadLibrary / dlopen path always works.
+    // That also applies to the Turnip driver bundled below: the Vulkan ICD
+    // manifest points at a real file in nativeLibraryDir, which only exists when
+    // the libraries are extracted.
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+            // Turnip is pre-stripped (mesa -Dstrip=true); re-stripping a foreign
+            // ELF built by an older llvm-strip can corrupt it.
+            keepDebugSymbols += "**/libvulkan_turnip.so"
+        }
+    }
 
     lint {
         abortOnError = false

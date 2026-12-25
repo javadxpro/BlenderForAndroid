@@ -24,7 +24,9 @@
  */
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_main.h>
+#include <SDL3/SDL_system.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -33,8 +35,17 @@
 #include <android/native_window.h>
 #include <vulkan/vulkan.h>
 
+#include <dlfcn.h>
+#include <jni.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #ifndef EGL_OPENGL_ES3_BIT_KHR
@@ -164,6 +175,200 @@ void egl_destroy(EGLState &state)
 /** \name GPU capability report
  * \{ */
 
+/* ------------------------------------------------------------------------- */
+/* Turnip, app-scoped (no root, no system change)                            */
+/* ------------------------------------------------------------------------- */
+/*
+ * Why this exists: the Android *system* Vulkan loader discovers drivers only via
+ * `hw_get_module("vulkan")`, i.e. `/vendor/lib64/hw/vulkan.<ro.hardware.vulkan>.so`,
+ * and ignores VK_ICD_FILENAMES / VK_DRIVER_FILES. The only root-free way to give
+ * one process a different ICD is therefore to make that process load the driver
+ * itself and tell the loader about it. This probe does exactly that and reports
+ * whether the attempt was honoured, so the Blender app can rely on it:
+ *
+ *   1. Turnip ships inside the APK as a real JNI library
+ *      (`libvulkan_turnip.so` in jniLibs). PackageManager installs it into
+ *      `nativeLibraryDir`, which is the one place an app may dlopen() code from
+ *      (Android 10+ forbids executing files in the writable data directory).
+ *   2. An ICD *manifest* (a data file, so the data dir is fine) is written at
+ *      runtime with an absolute `library_path` to that file.
+ *   3. VK_ICD_FILENAMES + VK_DRIVER_FILES are set before any Vulkan call.
+ *
+ * The rest of the system — games, camera, the launcher — keeps the stock
+ * Qualcomm driver, and nothing here needs root or a reboot. If the loader turns
+ * out to ignore the variables, the log says so and the fallback is a private
+ * Vulkan loader shipped in the APK (next step, only if measurement says so).
+ */
+
+/* Set once in main(), read by log_vulkan_info() for the verdict line. */
+bool g_turnip_requested = false;
+
+constexpr const char *kTurnipLibraryName = "libvulkan_turnip.so";
+constexpr const char *kTurnipApiVersion = "1.3.0";
+
+/* Address of a function in this translation unit, for dladdr(). A C++ function
+ * pointer cannot be cast to void* portably; the linker address is what dladdr
+ * wants and this cast is well defined on the NDK toolchains we build with. */
+void *this_library_marker()
+{
+  return reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(&this_library_marker));
+}
+
+/* nativeLibraryDir, derived from where our own .so was loaded from: no JNI, no
+ * assumptions about the package name, works for the Blender app as well. */
+std::string self_library_dir()
+{
+  Dl_info info{};
+  if (dladdr(this_library_marker(), &info) == 0 || info.dli_fname == nullptr) {
+    return {};
+  }
+  const std::string path(info.dli_fname);
+  const size_t slash = path.find_last_of('/');
+  return (slash == std::string::npos) ? std::string() : path.substr(0, slash);
+}
+
+/* Absolute path of the app's private data dir (<data>/files). */
+std::string app_files_dir()
+{
+  const char *internal = SDL_GetAndroidInternalStoragePath();
+  if (internal != nullptr && internal[0] != '\0') {
+    return std::string(internal);
+  }
+
+  /* SDL has not seen the activity yet (or SDL's Android layer changed). Fall
+   * back to a direct JNI call: Activity.getFilesDir().getAbsolutePath(). */
+  JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+  jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  if (env == nullptr || activity == nullptr) {
+    return {};
+  }
+  jclass activity_class = env->GetObjectClass(activity);
+  jmethodID get_files_dir = env->GetMethodID(activity_class, "getFilesDir", "()Ljava/io/File;");
+  if (get_files_dir == nullptr) {
+    env->ExceptionClear();
+    return {};
+  }
+  jobject file = env->CallObjectMethod(activity, get_files_dir);
+  if (env->ExceptionCheck() || file == nullptr) {
+    env->ExceptionClear();
+    return {};
+  }
+  jclass file_class = env->GetObjectClass(file);
+  jmethodID get_absolute_path = env->GetMethodID(
+      file_class, "getAbsolutePath", "()Ljava/lang/String;");
+  std::string result;
+  if (get_absolute_path != nullptr) {
+    auto jpath = static_cast<jstring>(env->CallObjectMethod(file, get_absolute_path));
+    if (!env->ExceptionCheck() && jpath != nullptr) {
+      const char *utf = env->GetStringUTFChars(jpath, nullptr);
+      if (utf != nullptr) {
+        result.assign(utf);
+        env->ReleaseStringUTFChars(jpath, utf);
+      }
+      env->DeleteLocalRef(jpath);
+    }
+    else {
+      env->ExceptionClear();
+    }
+  }
+  env->DeleteLocalRef(file_class);
+  env->DeleteLocalRef(file);
+  env->DeleteLocalRef(activity_class);
+  return result;
+}
+
+bool ensure_directory(const std::string &path)
+{
+  if (mkdir(path.c_str(), 0700) == 0) {
+    return true;
+  }
+  struct stat st{};
+  return (stat(path.c_str(), &st) == 0) && S_ISDIR(st.st_mode);
+}
+
+/* Returns true when an ICD manifest for the bundled Turnip was installed for
+ * this process. The paths are reported so the log is self-contained. */
+bool prepare_turnip_icd(std::string *manifest_path_out, std::string *driver_path_out)
+{
+#if !defined(__aarch64__)
+  LOGI("turnip: not an arm64 build — skipping (no arm64 driver is bundled)");
+  return false;
+#endif
+
+  const std::string lib_dir = self_library_dir();
+  if (lib_dir.empty()) {
+    LOGE("turnip: could not determine nativeLibraryDir (dladdr failed)");
+    return false;
+  }
+  const std::string driver_path = lib_dir + "/" + kTurnipLibraryName;
+  if (access(driver_path.c_str(), R_OK) != 0) {
+    LOGI("turnip: %s is not bundled in this APK — the system driver stays in use",
+         driver_path.c_str());
+    return false;
+  }
+  LOGI("turnip: bundled driver: %s", driver_path.c_str());
+
+  /* Open it ourselves first: if bionic cannot map it (ABI, API level, missing
+   * symbols) the log shows why instead of a bare vkCreateInstance failure. It is
+   * left loaded on purpose — the Vulkan loader will open the same file again. */
+  void *driver = dlopen(driver_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (driver == nullptr) {
+    LOGE("turnip: dlopen failed: %s", dlerror());
+    return false;
+  }
+  const void *negotiate = dlsym(driver, "vk_icdNegotiateLoaderICDInterfaceVersion");
+  LOGI("turnip: dlopen OK | vk_icdNegotiateLoaderICDInterfaceVersion %s",
+       negotiate != nullptr ? "present" : "MISSING");
+  if (negotiate == nullptr) {
+    /* Not a Vulkan ICD at all — refuse to point the loader at it. */
+    LOGE("turnip: refusing to use %s as an ICD (wrong file?)", driver_path.c_str());
+    return false;
+  }
+
+  const std::string files_dir = app_files_dir();
+  if (files_dir.empty()) {
+    LOGE("turnip: could not resolve the app data directory");
+    return false;
+  }
+  const std::string icd_dir = files_dir + "/turnip";
+  if (!ensure_directory(icd_dir)) {
+    LOGE("turnip: cannot create %s", icd_dir.c_str());
+    return false;
+  }
+  const std::string manifest_path = icd_dir + "/turnip_icd.json";
+  FILE *manifest = fopen(manifest_path.c_str(), "w");
+  if (manifest == nullptr) {
+    LOGE("turnip: cannot write %s", manifest_path.c_str());
+    return false;
+  }
+  fprintf(manifest,
+          "{\n"
+          "  \"file_format_version\": \"1.0.0\",\n"
+          "  \"ICD\": {\n"
+          "    \"library_path\": \"%s\",\n"
+          "    \"api_version\": \"%s\"\n"
+          "  }\n"
+          "}\n",
+          driver_path.c_str(),
+          kTurnipApiVersion);
+  fclose(manifest);
+  LOGI("turnip: ICD manifest written: %s", manifest_path.c_str());
+
+  /* Both names: VK_DRIVER_FILES is the modern one, VK_ICD_FILENAMES the one
+   * older loaders (and the Android 13 loader, if it honours either) look for. */
+  setenv("VK_DRIVER_FILES", manifest_path.c_str(), 1);
+  setenv("VK_ICD_FILENAMES", manifest_path.c_str(), 1);
+  LOGI("turnip: VK_DRIVER_FILES/VK_ICD_FILENAMES -> %s", manifest_path.c_str());
+
+  if (manifest_path_out != nullptr) {
+    *manifest_path_out = manifest_path;
+  }
+  if (driver_path_out != nullptr) {
+    *driver_path_out = driver_path;
+  }
+  return true;
+}
+
 void log_gl_backend_verdict()
 {
   const char *version = gl_string(GL_VERSION);
@@ -233,6 +438,15 @@ void log_vulkan_info()
         vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR"));
   }
 
+  /* Same reason as above: 1.1+ entry points are missing from the API-26 stub. */
+  auto pfn_get_physical_device_properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+      vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
+  if (pfn_get_physical_device_properties2 == nullptr) {
+    pfn_get_physical_device_properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2KHR"));
+  }
+  bool turnip_active = false;
+
   uint32_t device_count = 0;
   vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
   LOGI("Vulkan physical devices: %u", device_count);
@@ -256,6 +470,32 @@ void log_vulkan_info()
          VK_VERSION_PATCH(props.apiVersion),
          props.driverVersion,
          static_cast<int>(props.deviceType));
+
+    /* Identify the ICD itself, not just its API level: Turnip reports
+     * VK_DRIVER_ID_MESA_TURNIP here while the stock Qualcomm driver reports
+     * VK_DRIVER_ID_QUALCOMM_PROPRIETARY. */
+    if (pfn_get_physical_device_properties2 != nullptr) {
+      VkPhysicalDeviceDriverProperties driver_props{};
+      driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+      VkPhysicalDeviceProperties2 props2{};
+      props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+      props2.pNext = &driver_props;
+      pfn_get_physical_device_properties2(device, &props2);
+      LOGI("[%u] driver: name=\"%s\" id=%d (Mesa Turnip=%d)",
+           i,
+           driver_props.driverName,
+           static_cast<int>(driver_props.driverID),
+           static_cast<int>(VK_DRIVER_ID_MESA_TURNIP));
+      if (driver_props.driverID == VK_DRIVER_ID_MESA_TURNIP) {
+        turnip_active = true;
+      }
+    }
+    else {
+      LOGI("[%u] vkGetPhysicalDeviceProperties2 unavailable: cannot identify the ICD", i);
+    }
+    if (props.apiVersion >= VK_API_VERSION_1_3) {
+      turnip_active = true;
+    }
 
     VkPhysicalDeviceVulkan11Features features_11{};
     features_11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -312,6 +552,16 @@ void log_vulkan_info()
                                  "Vulkan 1.1 — an alternative ICD such as Turnip is required)");
   }
 
+  LOGI("Turnip active in this process: %s%s",
+       turnip_active ? "YES" : "NO",
+       turnip_active
+           ? " (bundled in the APK; the system ICD and other apps are untouched)"
+           : (g_turnip_requested
+                  ? " (requested, but the loader ignored VK_DRIVER_FILES/"
+                    "VK_ICD_FILENAMES — a private loader shipped in the APK is "
+                    "needed)"
+                  : " (not requested: no driver bundled or it failed to load)"));
+
   vkDestroyInstance(instance, nullptr);
 }
 
@@ -321,6 +571,12 @@ void log_vulkan_info()
 
 int main(int /*argc*/, char ** /*argv*/)
 {
+  /* Before anything can touch Vulkan: point this process at the Turnip driver
+   * bundled in the APK. No root, no reboot, no system-wide ICD swap. */
+  std::string turnip_manifest_path;
+  std::string turnip_driver_path;
+  g_turnip_requested = prepare_turnip_icd(&turnip_manifest_path, &turnip_driver_path);
+
   /* Runtime version of the loaded libSDL3.so. Deliberately not the compile-time
    * SDL_PATCHLEVEL macro: it was renamed to SDL_MICRO_VERSION in SDL 3.4. */
   const int sdl_version = SDL_GetVersion();
