@@ -5,9 +5,12 @@ name: Android Build
 # cannot execute there (cross-compiling to Android from an arm64 runner is not
 # supported). We therefore use the standard free `ubuntu-24.04` runner.
 #
-# The code-generation host tools (`datatoc`, `makesdna`, `makesrna`,
-# `shader_tool`) are built natively as x86_64-Linux and run on the same worker;
-# only the Blender app is cross-compiled to ARM64-Android via the NDK.
+# Two independent jobs:
+#   - `probe-apk`  : builds the M1 probe APK (SDL3 + EGL/GLES surface path).
+#                    Fast (~15 min), no Blender involved. This is the job that
+#                    proves the ABI/SDL/EGL/Gradle chain on a device.
+#   - `blender`    : cross-compiles Blender itself to an ARM64 ELF plus the
+#                    native host tools. Long (hours).
 
 on:
   workflow_dispatch:
@@ -20,7 +23,7 @@ env:
   NDK_VERSION: r27c
   # SDL3 is built from source for Android (not from vcpkg) so that the
   # cross-compiled .so and the vendored Java glue in android/ always match this
-  # exact tag. Bump both together.
+  # exact tag. Bump android/app/src/main/java/org/libsdl/app/* together with it.
   SDL3_TAG: release-3.4.22
   SDL3_DIR: /opt/sdl3-android
   API_LEVEL: "26"
@@ -29,7 +32,94 @@ env:
   ANDROID_NDK_HOME: /opt/android-ndk-r27c
 
 jobs:
-  build:
+  # ==========================================================================
+  # M1: probe APK — SDL3 + EGL/GLES, no Blender.
+  # ==========================================================================
+  probe-apk:
+    name: M1 probe APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          echo "DEBIAN_FRONTEND=noninteractive" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git ca-certificates unzip curl
+
+      - name: Download Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          curl -fL -o /tmp/ndk.zip \
+            "https://dl.google.com/android/repository/android-ndk-${{ env.NDK_VERSION }}-linux.zip"
+          unzip -q /tmp/ndk.zip -d /opt
+          echo "ANDROID_NDK_HOME=/opt/android-ndk-${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Build SDL3 for Android (${{ env.SDL3_TAG }})
+        run: |
+          git clone --depth 1 --branch "${SDL3_TAG}" \
+            https://github.com/libsdl-org/SDL.git /opt/sdl3-src
+          cmake -S /opt/sdl3-src -B /opt/sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DCMAKE_ANDROID_NDK="$ANDROID_NDK_HOME" \
+            -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a \
+            -DCMAKE_ANDROID_API=${{ env.API_LEVEL }} \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-${{ env.API_LEVEL }} \
+            -DCMAKE_INSTALL_PREFIX="$SDL3_DIR" \
+            -DSDL_SHARED=ON -DSDL_STATIC=ON \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build /opt/sdl3-build --parallel
+          cmake --install /opt/sdl3-build
+          ls -la "$SDL3_DIR/lib" "$SDL3_DIR/lib/cmake/SDL3"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 cmake;3.22.1'
+
+      - name: Restore Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+
+      - name: Build M1 probe APK
+        working-directory: android
+        env:
+          SDL3_DIR: ${{ env.SDL3_DIR }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload M1 APK
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-android-m1-apk
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/logs/*.txt
+          if-no-files-found: warn
+
+  # ==========================================================================
+  # Blender itself: native host tools + ARM64 cross-build.
+  # ==========================================================================
+  blender:
+    name: Blender ARM64 (host tools + cross-build)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -77,7 +167,7 @@ jobs:
         run: git clone --depth=1 https://github.com/microsoft/vcpkg.git /opt/vcpkg
 
       - name: Configure vcpkg binary cache
-        # vcpkg builds ~14 dependencies twice (host + Android). Without a binary
+        # vcpkg builds ~13 dependencies twice (host + Android). Without a binary
         # cache every run rebuilds OpenEXR/OpenImageIO/OpenColorIO/... from
         # source, which does not fit in a 6h job on a 2-core runner.
         run: |
@@ -129,13 +219,11 @@ jobs:
             eigen3 freetype brotli zlib zstd tiff libpng libjpeg-turbo
 
       # ------------------------------------------------------------------
-      # Step 0: SDL3 for Android, pinned (must match android/ Java glue)
+      # SDL3 for Android, pinned (Blender links it through GHOST).
       # ------------------------------------------------------------------
       - name: Build SDL3 for Android (${{ env.SDL3_TAG }})
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
         run: |
-          git clone --depth 1 --branch "${{ env.SDL3_TAG }}" \
+          git clone --depth 1 --branch "${SDL3_TAG}" \
             https://github.com/libsdl-org/SDL.git /opt/sdl3-src
           cmake -S /opt/sdl3-src -B /opt/sdl3-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -147,10 +235,9 @@ jobs:
             -DANDROID_PLATFORM=android-${{ env.API_LEVEL }} \
             -DCMAKE_INSTALL_PREFIX="$SDL3_DIR" \
             -DSDL_SHARED=ON -DSDL_STATIC=ON \
-            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
           cmake --build /opt/sdl3-build --parallel
           cmake --install /opt/sdl3-build
-          ls -la "$SDL3_DIR/lib"
 
       # ------------------------------------------------------------------
       # Step 1: build the host tools natively so they can run on this worker
@@ -220,43 +307,14 @@ jobs:
       - name: Build Android
         run: ninja -C build-android blender
 
-      # ------------------------------------------------------------------
-      # Step 3: M1 probe APK (SDL3 + EGL/GLES surface path, no Blender yet)
-      # ------------------------------------------------------------------
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 cmake;3.22.1'
-
-      - name: Build M1 APK
-        working-directory: android
-        env:
-          SDL3_DIR: ${{ env.SDL3_DIR }}
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
-        run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
-
-      - name: Upload M1 APK
+      - name: Upload ELF + shared deps
         uses: actions/upload-artifact@v4
-        with:
-          name: blender-android-m1-apk
-          path: android/app/build/outputs/apk/debug/*.apk
-
-      - name: Upload APK / binaries artifact
-        uses: actions/upload-artifact@v4
-        if: success()
+        if: always()
         with:
           name: blender-arm64-android
           path: |
             build-android/bin/*
             build-android/source/creator/*
-            # Shared deps required to actually run the ELF on a device
-            # (e.g. `adb push` to /data/local/tmp on a rooted phone).
             /opt/vcpkg/installed/arm64-android/lib/*.so
+            ${{ env.SDL3_DIR }}/lib/*.so
+          if-no-files-found: warn
