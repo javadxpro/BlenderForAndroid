@@ -115,6 +115,7 @@ meson setup "$BUILD_DIR" \
   -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dvulkan-beta=true \
   -Dfreedreno-kmds=kgsl \
   -Degl=disabled -Dglx=disabled -Dgbm=disabled \
+  -Dtools= \
   -Dwerror=false
 
 log "ninja build"
