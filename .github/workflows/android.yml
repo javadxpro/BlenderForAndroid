@@ -6,10 +6,10 @@ name: Android Build (Blender ARM64)
 
 on:
   workflow_dispatch:
+  # No branch filter: `branches` and `paths` are ANDed, which would make this
+  # workflow unreachable from feature branches. The path filter alone keeps
+  # documentation / APK-only commits from queueing a multi-hour job.
   push:
-    branches: [main]
-    # Also rebuild when the port itself changes, without queueing a multi-hour
-    # job for documentation or APK-only commits.
     paths:
       - 'port/**'
       - '.github/workflows/android.yml'
