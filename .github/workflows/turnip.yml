@@ -9,6 +9,13 @@ name: Turnip (Mesa) for Adreno 640
 # Deliberately separate from android.yml: this must never queue the multi-hour
 # Blender build, and android.yml's path filter keeps it from doing so.
 
+# The default GITHUB_TOKEN is read-only here; publishing the driver needs
+# contents: write (without it action-gh-release fails with "Resource not
+# accessible by integration" and, because the step is continue-on-error, the
+# build looks green with no release).
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
     inputs:
