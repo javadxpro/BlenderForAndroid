@@ -81,6 +81,14 @@ set(WITH_OPENSUBDIV OFF CACHE BOOL "" FORCE)
 set(WITH_OPENPGL OFF CACHE BOOL "" FORCE)
 set(WITH_XR_OPENXR OFF CACHE BOOL "" FORCE)
 
+# Optional dependencies that have no arm64-android provider yet. They are ON by
+# default in the root CMakeLists, and unlike the platform_unix.cmake path nothing
+# turns them off when the package is missing -- the consumer just fails on a
+# missing header (e.g. `manifold/manifold.h`, `openjpeg.h`, `webp/...`).
+set(WITH_MANIFOLD OFF CACHE BOOL "" FORCE)
+set(WITH_IMAGE_OPENJPEG OFF CACHE BOOL "" FORCE)
+set(WITH_IMAGE_WEBP OFF CACHE BOOL "" FORCE)
+
 set(WITH_BOOST OFF CACHE BOOL "" FORCE)
 set(WITH_USD OFF CACHE BOOL "" FORCE)
 set(WITH_ALEMBIC OFF CACHE BOOL "" FORCE)
@@ -225,6 +233,12 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
 if(NOT TARGET SDL3::SDL3)
   find_package(SDL3 CONFIG REQUIRED)
 endif()
+
+# `WITH_SDL` is the switch that populates the `bf::dependencies::optional::sdl`
+# interface target in `build_files/cmake/platform/dependency_targets.cmake`, and
+# GHOST links exactly that target. Without it the target is empty and every
+# `#include "SDL3/SDL.h"` in GHOST fails, even though SDL3::SDL3 was found here.
+set(WITH_SDL ON CACHE BOOL "" FORCE)
 
 # --------------------------------------------------------------------------
 # EGL and OpenGL ES are provided by the Android NDK.

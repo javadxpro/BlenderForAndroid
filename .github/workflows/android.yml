@@ -229,10 +229,15 @@ jobs:
           rc=$?
           tail -n 200 /tmp/ninja.log
           if [ $rc -ne 0 ]; then
+            # Every translator unit that failed, as its own annotation: a single
+            # aggregated annotation is truncated at ~1.9 kB and hides the rest of
+            # a `-k 0` error burst, which then costs another multi-hour run.
             echo "::error::ninja failed (exit ${rc})"
-            ERRORS=$(grep -E "error:|FAILED:|undefined reference|fatal error|cannot find" /tmp/ninja.log \
-              | tr -d '\r' | head -25 | paste -sd'|' - | cut -c1-1900)
-            echo "::error::${ERRORS}"
+            grep -aE "fatal error|error:|FAILED:|undefined reference|cannot find|ninja: build stopped" /tmp/ninja.log \
+              | grep -v "^\[" | tr -d '\r' | awk '!seen[$0]++' | head -60 \
+              | while IFS= read -r line; do
+                  echo "::error::${line:0:1500}"
+                done
           fi
           exit $rc
 
