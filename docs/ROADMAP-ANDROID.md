@@ -237,6 +237,36 @@ Turnip active in this process: YES|NO
 Important when testing: disable the `turnip` Magisk module first and reboot,
 otherwise the system ICD *is* Turnip and `YES` proves nothing.
 
+### What the first app-scoped attempt measured
+
+The probe found and opened the driver, then `dlopen` failed:
+
+```
+turnip: bundled driver: /data/app/~~…/lib/arm64/libvulkan_turnip.so
+turnip: dlopen failed: library "libhardware.so" not found:
+        needed by …/libvulkan_turnip.so in namespace clns-4
+```
+
+That is the packaging constraint of this route, and it is *not* visible when the
+driver is installed system-wide:
+
+- Building with `platforms=android` + `android-stub=true` leaves `DT_NEEDED`
+  entries on AOSP-private libraries. The final list is
+  `libhardware.so, liblog.so, libnativewindow.so, libsync.so, libm.so, libz.so,
+  libdl.so, libc.so`. Inside the `sphal`/vendor namespace (Magisk route) those
+  resolve on the device; an **app** namespace only exposes NDK public libraries,
+  so `libhardware.so` and `libsync.so` must ship with the driver. Mesa's own stub
+  builds of both are bundled into `deps/` and copied into `jniLibs` next to the
+  driver, where the namespace search finds them by soname (Android ignores
+  `DT_RPATH`, so "just add an rpath" is not an option).
+- `libc++_shared.so` was in that list too. It is not part of Android and this app
+  links `c++_static`, so the very next `dlopen` would have failed on it. The
+  driver is now linked with `-static-libstdc++` (the NDK's static-runtime switch)
+  and the dependency is gone from `DT_NEEDED`.
+- The build's own facts are published as the `turnip` release notes
+  (`DT_NEEDED`, bundled stubs, Mesa version), so this analysis is readable through
+  the API instead of being trapped in a job log.
+
 ## 3. Milestones
 
 ### M0 — trustworthy build pipeline (done in this branch)
