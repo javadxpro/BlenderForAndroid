@@ -64,10 +64,14 @@ jobs:
           rc=$?
           tail -n 120 /tmp/turnip.log
           if [ $rc -ne 0 ]; then
+            # Keep the annotations small and signal-heavy: meson's configure log is
+            # full of benign "lxml not found, skipping validation" noise.
             echo "::error::turnip build failed (exit ${rc})"
-            ERRORS=$(grep -E "ERROR|error:|FAILED:|not found|No such file|Dependency|undefined reference" \
-              /tmp/turnip.log | tr -d '\r' | head -25 | paste -sd'|' - | cut -c1-1900)
+            ERRORS=$(grep -aE "ERROR|error:|FAILED:|fatal error|undefined symbol|ninja: build stopped|Program .* not found" \
+              /tmp/turnip.log | grep -v "lxml not found" | tr -d '\r' \
+              | tail -20 | paste -sd'|' - | cut -c1-1900)
             echo "::error::${ERRORS}"
+            echo "::error::tail: $(tail -n 12 /tmp/turnip.log | tr -d '\r' | paste -sd'|' - | cut -c1-1900)"
           fi
           exit $rc
 
