@@ -64,3 +64,18 @@ app/src/main/res/values/*        app name / theme
 - No surface-loss handling: sending the app to the background and back will make
   the probe's EGL surface stale (Blender needs this too, tracked in M4).
 - Nothing of Blender is linked yet; the app is ~4 MB and shows a solid colour.
+
+## CI status
+
+`.github/workflows/android-apk.yml` builds this project on every push (fast job,
+~4 min on a free runner) and uploads the artifact `blender-android-m1-apk`.
+The long Blender cross-build lives in `.github/workflows/android.yml` and is only
+triggered on `main` or manually.
+
+First green run: `51751684918`. Two things it caught:
+
+- `android.ndkVersion` must equal the revision at `ANDROID_NDK_HOME`, otherwise
+  AGP fails with `[CXX1100]` — `app/build.gradle` now reads `Pkg.Revision` from
+  the NDK's `source.properties`.
+- SDL 3.4 renamed `SDL_PATCHLEVEL` to `SDL_MICRO_VERSION`; the probe logs the
+  linked version through `SDL_GetVersion()` instead of the macros.

@@ -1,0 +1,148 @@
+name: Android APK (M1 probe)
+
+# Fast job: proves the ABI/SDL/EGL/Gradle chain by building the probe APK.
+# Deliberately separate from the long Blender cross-build so that doc/CI commits
+# do not queue a multi-hour job.
+#
+# MUST run on an x86_64 host: the Android NDK ships x86_64-only Linux host
+# binaries, so ARM runners cannot use it.
+
+on:
+  workflow_dispatch:
+  push:
+
+env:
+  # Blender upstream commit this port is based on.
+  BLENDER_COMMIT: be07d99aaed8df8a9b47d73b7726f721b94b74e3
+  NDK_VERSION: r27c
+  # SDL3 is built from source for Android (not from vcpkg) so that the
+  # cross-compiled .so and the vendored Java glue in android/ always match this
+  # exact tag. Bump android/app/src/main/java/org/libsdl/app/* together with it.
+  SDL3_TAG: release-3.4.22
+  SDL3_DIR: /opt/sdl3-android
+  API_LEVEL: "26"
+  # Native deps for the host tools (vcpkg triplet; x64-linux on x86_64 hosts).
+  HOST_TRIPLET: x64-linux
+  ANDROID_NDK_HOME: /opt/android-ndk-r27c
+
+jobs:
+  # ==========================================================================
+  # M1: probe APK — SDL3 + EGL/GLES, no Blender.
+  # ==========================================================================
+  probe-apk:
+    name: M1 probe APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          echo "DEBIAN_FRONTEND=noninteractive" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git ca-certificates unzip curl
+
+      - name: Download Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          curl -fL -o /tmp/ndk.zip \
+            "https://dl.google.com/android/repository/android-ndk-${{ env.NDK_VERSION }}-linux.zip"
+          unzip -q /tmp/ndk.zip -d /opt
+          echo "ANDROID_NDK_HOME=/opt/android-ndk-${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Build SDL3 for Android (${{ env.SDL3_TAG }})
+        run: |
+          git clone --depth 1 --branch "${SDL3_TAG}" \
+            https://github.com/libsdl-org/SDL.git /opt/sdl3-src
+          cmake -S /opt/sdl3-src -B /opt/sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DCMAKE_ANDROID_NDK="$ANDROID_NDK_HOME" \
+            -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a \
+            -DCMAKE_ANDROID_API=${{ env.API_LEVEL }} \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-${{ env.API_LEVEL }} \
+            -DCMAKE_INSTALL_PREFIX="$SDL3_DIR" \
+            -DSDL_SHARED=ON -DSDL_STATIC=ON \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build /opt/sdl3-build --parallel
+          cmake --install /opt/sdl3-build
+          ls -la "$SDL3_DIR/lib" "$SDL3_DIR/lib/cmake/SDL3"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Installed by hand (pinned URL) rather than through a third-party action:
+      # fewer moving parts, and failures are mirrored as annotations, which are
+      # readable through the API even when the raw job log is not.
+      - name: Set up Android SDK
+        run: |
+          set +e
+          {
+            SDK_ROOT="$HOME/android-sdk"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fL -o /tmp/cmdtools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            unzip -q -o /tmp/cmdtools.zip -d /tmp/cmdtools
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv /tmp/cmdtools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            SM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SM" --sdk_root="$SDK_ROOT" --licenses > /dev/null
+            "$SM" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-35" \
+              "build-tools;35.0.0" "cmake;3.22.1"
+            echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "sdk ready at $SDK_ROOT"
+          } > /tmp/sdk.log 2>&1
+          rc=$?
+          tail -n 40 /tmp/sdk.log
+          if [ $rc -ne 0 ]; then
+            grep -i -m 12 -E "error|exception|not found|failed|denied" /tmp/sdk.log \
+              | tr -d '\r' | while IFS= read -r line; do echo "::error::${line}"; done
+          fi
+          exit $rc
+
+      - name: Restore Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+
+      - name: Build M1 probe APK
+        working-directory: android
+        env:
+          SDL3_DIR: ${{ env.SDL3_DIR }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          chmod +x gradlew
+          echo "SDL3_DIR=$SDL3_DIR ANDROID_NDK_HOME=$ANDROID_NDK_HOME ANDROID_HOME=$ANDROID_HOME"
+          set +e
+          ./gradlew --no-daemon --stacktrace assembleDebug > /tmp/gradle.log 2>&1
+          rc=$?
+          # Always echo the log so it is in the step output, and mirror the
+          # interesting lines as annotations (the job log itself lives on GitHub's
+          # blob storage, annotations are readable through the REST API).
+          tail -n 120 /tmp/gradle.log
+          if [ $rc -ne 0 ]; then
+            grep -m 25 -E "error:|FAILURE|What went wrong|Caused by|Could not|not found|Execution failed" /tmp/gradle.log \
+              | tr -d '\r' | head -25 \
+              | while IFS= read -r line; do echo "::error::${line}"; done
+          fi
+          exit $rc
+
+      - name: Upload M1 APK
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-android-m1-apk
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/logs/*.txt
+          if-no-files-found: warn
