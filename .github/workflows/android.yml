@@ -214,7 +214,22 @@ jobs:
             -DWITH_DOC_MANPAGE=OFF
 
       - name: Build Android
-        run: ninja -C build-android blender
+        # The raw job log lives on GitHub's blob storage, which is not always
+        # reachable; mirror the compiler errors as annotations so they can be read
+        # through the REST API. `-k 0` keeps ninja going so one run reports as
+        # many independent errors as possible.
+        run: |
+          set +e
+          ninja -C build-android -k 0 blender > /tmp/ninja.log 2>&1
+          rc=$?
+          tail -n 200 /tmp/ninja.log
+          if [ $rc -ne 0 ]; then
+            echo "::error::ninja failed (exit ${rc})"
+            ERRORS=$(grep -E "error:|FAILED:|undefined reference|fatal error|cannot find" /tmp/ninja.log \
+              | tr -d '\r' | head -25 | paste -sd'|' - | cut -c1-1900)
+            echo "::error::${ERRORS}"
+          fi
+          exit $rc
 
       - name: Upload ELF + shared deps
         uses: actions/upload-artifact@v4

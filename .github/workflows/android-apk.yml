@@ -11,6 +11,11 @@ on:
   workflow_dispatch:
   push:
 
+# Needed to publish the APK as a release asset (the artifact below requires a
+# GitHub login, which a phone browser usually does not have).
+permissions:
+  contents: write
+
 env:
   # Blender upstream commit this port is based on.
   BLENDER_COMMIT: be07d99aaed8df8a9b47d73b7726f721b94b74e3
@@ -136,6 +141,41 @@ jobs:
               | while IFS= read -r line; do echo "::error::${line}"; done
           fi
           exit $rc
+
+      - name: Stage APK for release
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/blender-android-m1-probe.apk
+          ls -la dist
+
+      # Direct download link for the device (no GitHub login, no adb):
+      #   https://github.com/<owner>/<repo>/releases/download/m1-probe/blender-android-m1-probe.apk
+      # `continue-on-error`: publishing is a convenience, it must not turn a
+      # successful build red (e.g. when the repo's workflow token is read-only
+      # under Settings -> Actions -> Workflow permissions).
+      - name: Publish APK as release asset
+        if: hashFiles('dist/blender-android-m1-probe.apk') != ''
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: m1-probe
+          name: M1 probe APK (latest build)
+          prerelease: true
+          body: |
+            Probe APK for milestone M1: SDL3 + EGL/GLES surface path, no Blender yet.
+
+            Install on a rooted device (no adb needed):
+
+            ```sh
+            su -c 'pm install -r /sdcard/Download/blender-android-m1-probe.apk'
+            su -c 'am start -n org.blender.android/.BlenderActivity'
+            su -c 'logcat -s blender-probe'
+            ```
+
+            The app clears the screen to an animated colour and logs `EGL`,
+            `GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`, `GLSL_VERSION` and the fps.
+            Send those lines back — they decide the GL (Zink) vs Vulkan route.
+          files: dist/blender-android-m1-probe.apk
 
       - name: Upload M1 APK
         uses: actions/upload-artifact@v4
