@@ -240,6 +240,37 @@ endif()
 # `#include "SDL3/SDL.h"` in GHOST fails, even though SDL3::SDL3 was found here.
 set(WITH_SDL ON CACHE BOOL "" FORCE)
 
+# Belt and braces: the CMake job above has since been observed *not* to be enough
+# (GHOST still failed on `SDL3/SDL.h` while SDL3::SDL3 resolved fine), so put the
+# include directory on every target in the build as well, and populate the
+# dependency target directly if it exists. Both are cheap and idempotent; a
+# missing SDL3 header here costs a two-hour cross-build to discover.
+set(_sdl3_include_dirs "")
+if(TARGET SDL3::SDL3)
+  get_target_property(_sdl3_from_target SDL3::SDL3 INTERFACE_INCLUDE_DIRECTORIES)
+  if(_sdl3_from_target)
+    list(APPEND _sdl3_include_dirs ${_sdl3_from_target})
+  endif()
+endif()
+if(SDL3_DIR)
+  list(APPEND _sdl3_include_dirs "${SDL3_DIR}/include")
+elseif(DEFINED ENV{SDL3_DIR})
+  list(APPEND _sdl3_include_dirs "$ENV{SDL3_DIR}/include")
+endif()
+if(_sdl3_include_dirs)
+  list(REMOVE_DUPLICATES _sdl3_include_dirs)
+  include_directories(SYSTEM ${_sdl3_include_dirs})
+  message(STATUS "SDL3 include directories: ${_sdl3_include_dirs}")
+else()
+  message(WARNING "SDL3 include directory not found: GHOST's SDL backend will fail to compile")
+endif()
+
+if(TARGET bf_deps_optional_sdl AND TARGET SDL3::SDL3)
+  # `dependency_targets.cmake` only fills this in `if(WITH_SDL)`; do it again here
+  # so GHOST gets SDL3's include dirs and libraries through the target it links.
+  target_link_libraries(bf_deps_optional_sdl INTERFACE SDL3::SDL3)
+endif()
+
 # --------------------------------------------------------------------------
 # EGL and OpenGL ES are provided by the Android NDK.
 # No additional find_package needed - they are part of the NDK sysroot.
