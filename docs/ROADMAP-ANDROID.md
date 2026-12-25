@@ -158,6 +158,40 @@ How Android accepts a driver at all — this is why the obvious approach is wron
 Order of work: Turnip → probe verdict must flip to `YES` on device → only then the
 GL/Zink build of Mesa (gallium `zink` + `libEGL`/`libGLESv2`) matters.
 
+### Turnip: built and published
+
+CI run `51775052681` (`.github/workflows/turnip.yml`) green, Mesa **26.3.3**,
+kgsl backend, NDK r27c clang, API 33. Assets on release tag `turnip`:
+
+| asset | size | what it is |
+| --- | --- | --- |
+| `turnip-magisk.zip` | 2,843,363 B | Magisk module: `/vendor/lib64/hw/vulkan.turnip.so` + `ro.hardware.vulkan=turnip` |
+| `turnip-aarch64.tar.gz` | 2,841,454 B | raw `vulkan.turnip.so` + AdrenoTools-style `meta.json` |
+| `build-info.txt` | 3,119 B | resolved Mesa version, ELF header, `DT_NEEDED` |
+| `turnip-magisk.zip.sha256` | 84 B | checksum |
+
+Install on the phone (no adb): Magisk app → Modules → Install from storage →
+`turnip-magisk.zip` → reboot. The module ships `action.sh` to flip
+`ro.hardware.vulkan` back to `adreno` (reboot required) without uninstalling.
+Verification: re-run the probe APK; `timelineSemaphore`/`bufferDeviceAddress`/
+`dynamic_rendering` should read 1 and the verdict should say `YES`, with
+`[0] Adreno (TM) 640 | device api 1.3.x` instead of `1.1.128`.
+
+Four failures worth remembering, each one cost a CI run:
+
+- GitLab's `/-/archive/` endpoint serves an HTML bot-check page to CI clients →
+  `unzip: End-of-central-directory signature not found`. Use
+  `https://archive.mesa3d.org/mesa-<ver>.tar.xz`.
+- `meson.build` needs `glslangValidator` at configure time even for a
+  Vulkan-only build → `glslang-tools`.
+- Mesa 26.3 resolves `libarchive`/`libxml2` for the freedreno tools regardless of
+  `-Dtools=`, and the vendored `subprojects/libarchive` then wants bionic-side
+  openssl. `--wrap-mode=nofallback` makes the (optional) lookup simply miss;
+  Mesa main fixes this properly in `b919d7741c`.
+- A bare `pkg-config = '/usr/bin/pkg-config'` in the cross file leaks *host*
+  libraries into the cross build (that is how the runner's `zstd.h` got in).
+  Scope `PKG_CONFIG_LIBDIR` to an empty dir; the NDK ships no `.pc` files.
+
 ## 3. Milestones
 
 ### M0 — trustworthy build pipeline (done in this branch)
