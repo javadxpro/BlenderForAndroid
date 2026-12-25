@@ -240,29 +240,55 @@ endif()
 # `#include "SDL3/SDL.h"` in GHOST fails, even though SDL3::SDL3 was found here.
 set(WITH_SDL ON CACHE BOOL "" FORCE)
 
-# Belt and braces: the CMake job above has since been observed *not* to be enough
-# (GHOST still failed on `SDL3/SDL.h` while SDL3::SDL3 resolved fine), so put the
-# include directory on every target in the build as well, and populate the
-# dependency target directly if it exists. Both are cheap and idempotent; a
-# missing SDL3 header here costs a two-hour cross-build to discover.
+# Belt and braces, twice over: `WITH_SDL` alone has been observed *not* to be
+# enough (GHOST still failed on `SDL3/SDL.h` while `find_package(SDL3)` resolved),
+# and `INTERFACE_INCLUDE_DIRECTORIES` on `SDL3::SDL3` is EMPTY in SDL 3.4 — the
+# include directories live on `SDL3::Headers`, and `SDL3::SDL3` is only an
+# interface that links to the shared library. So: collect the directory from every
+# source that might have it, verify with `EXISTS` that it really contains
+# `SDL3/SDL.h`, and then put it on every target in the build.
 set(_sdl3_include_dirs "")
-if(TARGET SDL3::SDL3)
-  get_target_property(_sdl3_from_target SDL3::SDL3 INTERFACE_INCLUDE_DIRECTORIES)
-  if(_sdl3_from_target)
-    list(APPEND _sdl3_include_dirs ${_sdl3_from_target})
+foreach(_sdl3_target SDL3::Headers SDL3::SDL3 SDL3::SDL3-shared SDL3::SDL3-static)
+  if(TARGET ${_sdl3_target})
+    get_target_property(_sdl3_target_dirs ${_sdl3_target} INTERFACE_INCLUDE_DIRECTORIES)
+    if(_sdl3_target_dirs)
+      list(APPEND _sdl3_include_dirs ${_sdl3_target_dirs})
+    endif()
   endif()
+endforeach()
+if(SDL3_INCLUDE_DIRS)
+  list(APPEND _sdl3_include_dirs ${SDL3_INCLUDE_DIRS})
 endif()
-if(SDL3_DIR)
-  list(APPEND _sdl3_include_dirs "${SDL3_DIR}/include")
-elseif(DEFINED ENV{SDL3_DIR})
+# NOTE: `find_package(X CONFIG)` sets `X_DIR` to the *config file's* directory
+# (<prefix>/lib/cmake/SDL3), not to the install prefix, so `SDL3_DIR/include`
+# points nowhere. Reverse it from the config directory as well.
+list(APPEND _sdl3_include_dirs
+  "${SDL3_DIR}/../../../include"
+  "${SDL3_DIR}/include"
+)
+if(DEFINED ENV{SDL3_DIR})
   list(APPEND _sdl3_include_dirs "$ENV{SDL3_DIR}/include")
 endif()
-if(_sdl3_include_dirs)
-  list(REMOVE_DUPLICATES _sdl3_include_dirs)
-  include_directories(SYSTEM ${_sdl3_include_dirs})
-  message(STATUS "SDL3 include directories: ${_sdl3_include_dirs}")
+foreach(_sdl3_prefix ${CMAKE_PREFIX_PATH})
+  list(APPEND _sdl3_include_dirs "${_sdl3_prefix}/include")
+endforeach()
+
+set(_sdl3_valid_include_dirs "")
+foreach(_sdl3_candidate ${_sdl3_include_dirs})
+  if(EXISTS "${_sdl3_candidate}/SDL3/SDL.h")
+    list(APPEND _sdl3_valid_include_dirs "${_sdl3_candidate}")
+  else()
+    message(STATUS "SDL3 candidate include dir without SDL3/SDL.h (ignored): ${_sdl3_candidate}")
+  endif()
+endforeach()
+if(_sdl3_valid_include_dirs)
+  list(REMOVE_DUPLICATES _sdl3_valid_include_dirs)
+  include_directories(SYSTEM ${_sdl3_valid_include_dirs})
+  message(STATUS "SDL3 include directories: ${_sdl3_valid_include_dirs}")
 else()
-  message(WARNING "SDL3 include directory not found: GHOST's SDL backend will fail to compile")
+  message(FATAL_ERROR
+    "No directory containing SDL3/SDL.h was found. Set SDL3_DIR to the SDL3 "
+    "install prefix (it must contain include/SDL3/SDL.h).")
 endif()
 
 if(TARGET bf_deps_optional_sdl AND TARGET SDL3::SDL3)

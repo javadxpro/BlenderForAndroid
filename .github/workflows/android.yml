@@ -218,6 +218,29 @@ jobs:
             -DWITH_INSTALL_PORTABLE=OFF -DWITH_BLENDER_THUMBNAILER=OFF \
             -DWITH_DOC_MANPAGE=OFF
 
+      # GHOST is tiny and is where the SDL/EGL windowing backend lives, so a
+      # mistake in the SDL3/Epoxy plumbing used to cost a full two-hour
+      # cross-build before it was visible. Build just that target first and
+      # mirror everything needed to diagnose it as annotations (which are
+      # readable through the API even when the raw job log is not).
+      - name: Preflight (GHOST only)
+        run: |
+          set +e
+          ninja -C build-android -v bf_intern_ghost > /tmp/ghost.log 2>&1
+          rc=$?
+          tail -n 60 /tmp/ghost.log
+          if [ $rc -ne 0 ]; then
+            echo "::error::GHOST preflight failed (exit ${rc}) — the full build below will fail the same way"
+            echo "::notice::header: $(ls -l /opt/sdl3-android/include/SDL3/SDL.h 2>&1 | head -1)"
+            echo "::notice::prefix: $(ls /opt/sdl3-android 2>&1 | tr '\n' ' ')"
+            echo "::notice::cache: $(grep -a -i -E '(:SDL3|WITH_SDL|SDL3_DIR)' build-android/CMakeCache.txt 2>/dev/null | tr '\n' '|' | cut -c1-1500)"
+            CMD=$(grep -a -m1 -E 'ghost.*-c .*GHOST_SystemSDL\.cc' /tmp/ghost.log)
+            echo "::notice::includes: $(echo "$CMD" | tr ' ' '\n' | grep -E '^-I|^-isystem' -A1 | tr '\n' ' ' | cut -c1-1500)"
+            echo "::notice::ghost-error: $(grep -a -m1 'fatal error' /tmp/ghost.log | cut -c1-800)"
+          else
+            echo "::notice::GHOST compiled cleanly"
+          fi
+
       - name: Build Android
         # The raw job log lives on GitHub's blob storage, which is not always
         # reachable; mirror the compiler errors as annotations so they can be read
