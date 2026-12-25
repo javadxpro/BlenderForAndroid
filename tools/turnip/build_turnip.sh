@@ -95,6 +95,10 @@ needs_exe_wrapper = true
 [built-in options]
 c_args = ['-O2']
 cpp_args = ['-O2']
+# Static libc++: otherwise the driver gets a DT_NEEDED on libc++_shared.so, which
+# is not part of Android (our app links c++_static), so an app-side dlopen of the
+# bundled driver would fail exactly like it did on libhardware.so.
+cpp_link_args = ['-static-libstdc++']
 EOF
 
 cat >"$WORK_DIR/native.txt" <<'EOF'
@@ -168,6 +172,16 @@ for lib in $NEEDED_LIST; do
       continue
       ;;
   esac
+  # libc++_shared.so is not in mesa's build tree; a matching copy comes from the
+  # NDK's sysroot (same revision the driver was linked against).
+  if [ "$lib" = "libc++_shared.so" ]; then
+    ndk_libcxx="$NDK_BIN/../sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+    if [ -f "$ndk_libcxx" ]; then
+      cp "$ndk_libcxx" "$DEPS_DIR/$lib"
+      log "  bundled from NDK: $lib"
+      continue
+    fi
+  fi
   found=$(find "$BUILD_DIR" -type f -name "$lib" | head -1)
   if [ -n "$found" ]; then
     cp "$found" "$DEPS_DIR/$lib"
