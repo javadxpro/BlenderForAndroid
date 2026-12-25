@@ -65,6 +65,43 @@ share all the packaging and input work, so A does not block B.
 Do **not** plan on porting the shaders to GLES 3.2: it is a repo-wide GLSL rewrite
 plus capability rework, strictly more work than either route above.
 
+## 2b. Measured device report (Poco X3 Pro, MIUI 14, Android 13, rooted)
+
+First on-device run of the M1 probe (release asset `m1-probe`):
+
+```
+SDL 3.4.22 | SDL video driver: android
+ANativeWindow = 0xb400007a98603010          # property path works
+EGL 1.5 | EGL_VENDOR = Android | EGL_VERSION = 1.5 Android META-EGL
+GL_VENDOR    = Qualcomm
+GL_RENDERER  = Adreno (TM) 640
+GL_VERSION   = OpenGL ES 3.2 V@0502.0 (GIT@83a0eede45, 2021-11-18)
+GLSL_VERSION = OpenGL ES GLSL ES 3.20
+surface 1080x2189 — 60.4 fps sustained
+eglSwapBuffers failed: 0x300d (EGL_BAD_SURFACE) when the app is backgrounded
+```
+
+Conclusions:
+
+- **Windowing is solved.** The SDL-window + `ANativeWindow` + `EGL_DEFAULT_DISPLAY`
+  + GLES path that `GHOST_ContextSDL_EGL` relies on works at display refresh rate.
+- **The stock driver cannot run either Blender backend.** GLES 3.2 has no desktop
+  GL 4.3 / GLSL 4.30 (the GL backend's shaders are `#version 430`), and this
+  driver is Vulkan 1.1-era, so it fails the Vulkan 1.2 `timelineSemaphore` /
+  `bufferDeviceAddress` gate.
+- **Turnip (Mesa's open-source Adreno Vulkan driver) is therefore mandatory** for
+  this device, which is only possible because it is rooted. It enables either:
+  - Vulkan backend (Vulkan 1.3+), or
+  - GL backend through Zink (GL 4.6 on top of Turnip), which needs no Blender GPU
+    code changes at all.
+- **Surface loss must be handled** (`EGL_BAD_SURFACE` on background/foreground
+  transitions); the probe now recreates the surface and logs the lifecycle events.
+
+The probe also reports, for every Vulkan device, the exact feature set Blender
+checks (`timelineSemaphore`, `bufferDeviceAddress`, `shaderDrawParameters`,
+`VK_KHR_swapchain`, `VK_KHR_dynamic_rendering`) and a one-line verdict — re-run it
+after installing Turnip to confirm the gate flips to `YES`.
+
 ## 3. Milestones
 
 ### M0 — trustworthy build pipeline (done in this branch)

@@ -3,23 +3,24 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 /** \file
- * M1 bring-up probe (not part of Blender).
+ * M1/M2 bring-up probe (not part of Blender).
  *
- * This exists to validate the windowing plumbing of the port on a real device
- * *before* any Blender code is involved. It deliberately mirrors the EGL path
- * used by `GHOST_ContextSDL_EGL`:
+ * Validates, on the actual device, the two things the port depends on:
  *
- *  - SDL creates the window without `SDL_WINDOW_OPENGL` (SDL's own GL support is
- *    never used on Android),
- *  - the native surface is fetched with `SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER`,
- *  - EGL is initialised directly with `EGL_DEFAULT_DISPLAY` and
- *    `EGL_OPENGL_ES_API`.
+ *  1. Windowing: SDL creates the window without `SDL_WINDOW_OPENGL`, the surface
+ *     comes from `SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER`, and EGL is driven
+ *     directly with `EGL_DEFAULT_DISPLAY` + `EGL_OPENGL_ES_API` — exactly what
+ *     `GHOST_ContextSDL_EGL` does. Also survives surface loss (app backgrounded).
  *
- * It also logs the real `GL_VENDOR` / `GL_RENDERER` / `GL_VERSION` strings, which
- * is what decides between the "GL backend" and "Vulkan backend" port routes.
+ *  2. GPU capability: reports what Blender's GPU backends require, so the
+ *     GL-vs-Vulkan decision is made from measurements instead of guesses:
+ *       - GL backend: desktop OpenGL 4.3 / GLSL 4.30 (not available on GLES)
+ *       - Vulkan backend: Vulkan 1.2 + timelineSemaphore + bufferDeviceAddress +
+ *         shaderDrawParameters + VK_KHR_swapchain + VK_KHR_dynamic_rendering
+ *         (see source/blender/gpu/vulkan/vk_backend.cc upstream)
  *
- * Everything is written to logcat (tag `blender-probe`):
- *   adb logcat -s blender-probe
+ * Output goes to logcat under the tag `blender-probe`:
+ *   adb logcat -s blender-probe    # or: su -c 'logcat -s blender-probe'
  */
 
 #include <SDL3/SDL.h>
@@ -30,9 +31,11 @@
 #include <GLES3/gl3.h>
 #include <android/log.h>
 #include <android/native_window.h>
+#include <vulkan/vulkan.h>
 
 #include <cmath>
-#include <cstdio>
+#include <cstring>
+#include <vector>
 
 #ifndef EGL_OPENGL_ES3_BIT_KHR
 #  define EGL_OPENGL_ES3_BIT_KHR 0x0040
@@ -57,6 +60,29 @@ const char *gl_string(GLenum name)
 {
   const GLubyte *value = glGetString(name);
   return value ? reinterpret_cast<const char *>(value) : "<null>";
+}
+
+ANativeWindow *get_native_window(SDL_Window *window)
+{
+  return static_cast<ANativeWindow *>(SDL_GetPointerProperty(
+      SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+}
+
+bool egl_make_surface(EGLState &state, ANativeWindow *native_window)
+{
+  if (state.surface != EGL_NO_SURFACE) {
+    eglDestroySurface(state.display, state.surface);
+    state.surface = EGL_NO_SURFACE;
+  }
+  if (native_window == nullptr) {
+    return false;
+  }
+  state.surface = eglCreateWindowSurface(
+      state.display, state.config, reinterpret_cast<EGLNativeWindowType>(native_window), nullptr);
+  if (state.surface == EGL_NO_SURFACE) {
+    return false;
+  }
+  return eglMakeCurrent(state.display, state.surface, state.surface, state.context) == EGL_TRUE;
 }
 
 bool egl_create(ANativeWindow *native_window, EGLState &state)
@@ -116,18 +142,7 @@ bool egl_create(ANativeWindow *native_window, EGLState &state)
     return false;
   }
 
-  state.surface = eglCreateWindowSurface(
-      state.display, state.config, reinterpret_cast<EGLNativeWindowType>(native_window), nullptr);
-  if (state.surface == EGL_NO_SURFACE) {
-    LOGE("eglCreateWindowSurface failed: 0x%x", eglGetError());
-    return false;
-  }
-
-  if (!eglMakeCurrent(state.display, state.surface, state.surface, state.context)) {
-    LOGE("eglMakeCurrent failed: 0x%x", eglGetError());
-    return false;
-  }
-  return true;
+  return egl_make_surface(state, native_window);
 }
 
 void egl_destroy(EGLState &state)
@@ -145,6 +160,146 @@ void egl_destroy(EGLState &state)
   eglTerminate(state.display);
 }
 
+/* -------------------------------------------------------------------- */
+/** \name GPU capability report
+ * \{ */
+
+void log_gl_backend_verdict()
+{
+  const char *version = gl_string(GL_VERSION);
+  GLint major = 0, minor = 0;
+  glGetIntegerv(GL_MAJOR_VERSION, &major);
+  glGetIntegerv(GL_MINOR_VERSION, &minor);
+
+  /* Blender's OpenGL backend compiles desktop GLSL (`#version 430`) and needs a
+   * desktop GL 4.3 context; a GLES context can never satisfy that directly. */
+  const bool is_gles = strstr(version, "OpenGL ES") != nullptr;
+  LOGI("Blender GL backend (needs desktop GL 4.3 / GLSL 4.30): %s%s",
+       is_gles ? "NOT available — this is an OpenGL ES context" : "context present",
+       is_gles ? " (needs a GL-over-Vulkan bridge such as Zink)" : "");
+  LOGI("Reported GLES %d.%d", static_cast<int>(major), static_cast<int>(minor));
+}
+
+bool device_has_extension(VkPhysicalDevice device, const char *name)
+{
+  uint32_t count = 0;
+  vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
+  std::vector<VkExtensionProperties> props(count);
+  vkEnumerateDeviceExtensionProperties(device, nullptr, &count, props.data());
+  for (const VkExtensionProperties &prop : props) {
+    if (strcmp(prop.extensionName, name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void log_vulkan_info()
+{
+  auto enumerate_instance_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+      vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
+  uint32_t loader_version = VK_API_VERSION_1_0;
+  if (enumerate_instance_version != nullptr) {
+    enumerate_instance_version(&loader_version);
+  }
+  LOGI("Vulkan loader: %u.%u.%u",
+       VK_VERSION_MAJOR(loader_version),
+       VK_VERSION_MINOR(loader_version),
+       VK_VERSION_PATCH(loader_version));
+
+  VkApplicationInfo app_info{};
+  app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  app_info.pApplicationName = "blender-probe";
+  app_info.apiVersion = VK_API_VERSION_1_1;
+
+  VkInstanceCreateInfo instance_info{};
+  instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+  instance_info.pApplicationInfo = &app_info;
+
+  VkInstance instance = VK_NULL_HANDLE;
+  const VkResult create_result = vkCreateInstance(&instance_info, nullptr, &instance);
+  if (create_result != VK_SUCCESS) {
+    LOGE("vkCreateInstance failed: %d (no Vulkan on this device?)", create_result);
+    return;
+  }
+
+  uint32_t device_count = 0;
+  vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
+  LOGI("Vulkan physical devices: %u", device_count);
+  if (device_count == 0) {
+    vkDestroyInstance(instance, nullptr);
+    return;
+  }
+  std::vector<VkPhysicalDevice> devices(device_count);
+  vkEnumeratePhysicalDevices(instance, &device_count, devices.data());
+
+  for (uint32_t i = 0; i < device_count; i++) {
+    VkPhysicalDevice device = devices[i];
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(device, &props);
+
+    LOGI("[%u] %s | device api %u.%u.%u | driver 0x%08x | type %d",
+         i,
+         props.deviceName,
+         VK_VERSION_MAJOR(props.apiVersion),
+         VK_VERSION_MINOR(props.apiVersion),
+         VK_VERSION_PATCH(props.apiVersion),
+         props.driverVersion,
+         static_cast<int>(props.deviceType));
+
+    VkPhysicalDeviceVulkan11Features features_11{};
+    features_11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    VkPhysicalDeviceVulkan12Features features_12{};
+    features_12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceFeatures2 features_2{};
+    features_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features_2.pNext = &features_11;
+    features_11.pNext = (props.apiVersion >= VK_API_VERSION_1_2) ? &features_12 : nullptr;
+    vkGetPhysicalDeviceFeatures2(device, &features_2);
+
+    const bool has_swapchain = device_has_extension(device, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    const bool has_dynamic_rendering = device_has_extension(device, "VK_KHR_dynamic_rendering");
+    bool dynamic_rendering_feature = false;
+#if defined(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES)
+    if (has_dynamic_rendering) {
+      VkPhysicalDeviceDynamicRenderingFeatures dynamic_features{};
+      dynamic_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+      VkPhysicalDeviceFeatures2 query{};
+      query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+      query.pNext = &dynamic_features;
+      vkGetPhysicalDeviceFeatures2(device, &query);
+      dynamic_rendering_feature = dynamic_features.dynamicRendering == VK_TRUE;
+    }
+#endif
+
+    LOGI("[%u] features: timelineSemaphore=%d bufferDeviceAddress=%d shaderDrawParameters=%d",
+         i,
+         features_12.timelineSemaphore == VK_TRUE,
+         features_12.bufferDeviceAddress == VK_TRUE,
+         features_11.shaderDrawParameters == VK_TRUE);
+    LOGI("[%u] extensions: swapchain=%d dynamic_rendering=%d (feature=%d)",
+         i,
+         has_swapchain,
+         has_dynamic_rendering,
+         dynamic_rendering_feature);
+
+    /* Same gate as `blender::gpu::missing_capabilities()` upstream. */
+    const bool api_1_2 = props.apiVersion >= VK_API_VERSION_1_2;
+    const bool blender_vulkan_ok = api_1_2 && features_12.timelineSemaphore == VK_TRUE &&
+                                   features_12.bufferDeviceAddress == VK_TRUE &&
+                                   features_11.shaderDrawParameters == VK_TRUE &&
+                                   has_swapchain && has_dynamic_rendering;
+    LOGI("[%u] Blender Vulkan backend usable here: %s%s", i, blender_vulkan_ok ? "YES" : "NO",
+         blender_vulkan_ok ? "" : " (needs Vulkan 1.2 + timeline semaphores + buffer device "
+                                 "address + dynamic rendering; stock Adreno 640 drivers are "
+                                 "Vulkan 1.1 — an alternative ICD such as Turnip is required)");
+  }
+
+  vkDestroyInstance(instance, nullptr);
+}
+
+/** \} */
+
 }  // namespace
 
 int main(int /*argc*/, char ** /*argv*/)
@@ -152,10 +307,12 @@ int main(int /*argc*/, char ** /*argv*/)
   /* Runtime version of the loaded libSDL3.so. Deliberately not the compile-time
    * SDL_PATCHLEVEL macro: it was renamed to SDL_MICRO_VERSION in SDL 3.4. */
   const int sdl_version = SDL_GetVersion();
-  LOGI("M1 probe starting (SDL %d.%d.%d)",
+  LOGI("probe starting (SDL %d.%d.%d)",
        SDL_VERSIONNUM_MAJOR(sdl_version),
        SDL_VERSIONNUM_MINOR(sdl_version),
        SDL_VERSIONNUM_MICRO(sdl_version));
+
+  log_vulkan_info();
 
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     LOGE("SDL_Init(SDL_INIT_VIDEO) failed: %s", SDL_GetError());
@@ -172,8 +329,7 @@ int main(int /*argc*/, char ** /*argv*/)
     return 1;
   }
 
-  ANativeWindow *native_window = static_cast<ANativeWindow *>(SDL_GetPointerProperty(
-      SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+  ANativeWindow *native_window = get_native_window(window);
   if (native_window == nullptr) {
     LOGE("No ANativeWindow: SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER is null");
     SDL_DestroyWindow(window);
@@ -194,16 +350,10 @@ int main(int /*argc*/, char ** /*argv*/)
   LOGI("GL_RENDERER  = %s", gl_string(GL_RENDERER));
   LOGI("GL_VERSION   = %s", gl_string(GL_VERSION));
   LOGI("GLSL_VERSION = %s", gl_string(GL_SHADING_LANGUAGE_VERSION));
-
-  GLint gles_major = 0, gles_minor = 0;
-  glGetIntegerv(GL_MAJOR_VERSION, &gles_major);
-  glGetIntegerv(GL_MINOR_VERSION, &gles_minor);
-  LOGI("Reported GLES %d.%d", gles_major, gles_minor);
-  if (gles_major < 3 || (gles_major == 3 && gles_minor < 2)) {
-    LOGE("Device exposes less than GLES 3.2; Blender's GL backend needs the 3.2 feature set.");
-  }
+  log_gl_backend_verdict();
 
   bool running = true;
+  bool surface_valid = true;
   Uint64 last_log = SDL_GetTicks();
   Uint64 frames = 0;
 
@@ -218,6 +368,21 @@ int main(int /*argc*/, char ** /*argv*/)
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
           LOGI("pixel size changed: %dx%d", event.window.data1, event.window.data2);
           break;
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+          LOGI("entering background (surface will become invalid)");
+          surface_valid = false;
+          break;
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+        case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_SHOWN:
+        case SDL_EVENT_WINDOW_EXPOSED:
+          if (!surface_valid) {
+            LOGI("foreground again: recreating the EGL surface");
+            native_window = get_native_window(window);
+            surface_valid = egl_make_surface(egl, native_window);
+            LOGI("surface recreated: %s", surface_valid ? "ok" : "failed");
+          }
+          break;
         default:
           break;
       }
@@ -225,8 +390,8 @@ int main(int /*argc*/, char ** /*argv*/)
 
     int width = 0, height = 0;
     SDL_GetWindowSizeInPixels(window, &width, &height);
-    if (width <= 0 || height <= 0) {
-      /* Surface not ready yet (e.g. still coming back from background). */
+    if (!surface_valid || width <= 0 || height <= 0) {
+      /* Surface not ready (e.g. still coming back from background). */
       SDL_Delay(16);
       continue;
     }
@@ -237,8 +402,15 @@ int main(int /*argc*/, char ** /*argv*/)
     glClear(GL_COLOR_BUFFER_BIT);
 
     if (!eglSwapBuffers(egl.display, egl.surface)) {
-      LOGE("eglSwapBuffers failed: 0x%x", eglGetError());
-      break;
+      const EGLint error = eglGetError();
+      /* 0x300d == EGL_BAD_SURFACE: the window behind the surface went away. */
+      LOGI("eglSwapBuffers failed: 0x%x — recreating the surface", error);
+      native_window = get_native_window(window);
+      surface_valid = egl_make_surface(egl, native_window);
+      if (!surface_valid) {
+        SDL_Delay(100);
+      }
+      continue;
     }
 
     frames++;
@@ -255,7 +427,7 @@ int main(int /*argc*/, char ** /*argv*/)
     }
   }
 
-  LOGI("M1 probe exiting");
+  LOGI("probe exiting");
   egl_destroy(egl);
   SDL_DestroyWindow(window);
   SDL_Quit();

@@ -31,6 +31,7 @@ target_link_libraries(main PRIVATE
   SDL3::SDL3
   EGL
   GLESv3
+  vulkan   # NDK ships libvulkan.so; used for the capability report
   android
   log
 )
