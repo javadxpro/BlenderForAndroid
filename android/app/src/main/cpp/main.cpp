@@ -149,7 +149,13 @@ void egl_destroy(EGLState &state)
 
 int main(int /*argc*/, char ** /*argv*/)
 {
-  LOGI("M1 probe starting (SDL %d.%d.%d)", SDL_MAJOR_VERSION, SDL_MINOR_VERSION, SDL_PATCHLEVEL);
+  /* Runtime version of the loaded libSDL3.so. Deliberately not the compile-time
+   * SDL_PATCHLEVEL macro: it was renamed to SDL_MICRO_VERSION in SDL 3.4. */
+  const int sdl_version = SDL_GetVersion();
+  LOGI("M1 probe starting (SDL %d.%d.%d)",
+       SDL_VERSIONNUM_MAJOR(sdl_version),
+       SDL_VERSIONNUM_MINOR(sdl_version),
+       SDL_VERSIONNUM_MICRO(sdl_version));
 
   if (!SDL_Init(SDL_INIT_VIDEO)) {
     LOGE("SDL_Init(SDL_INIT_VIDEO) failed: %s", SDL_GetError());
