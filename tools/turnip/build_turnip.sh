@@ -21,15 +21,17 @@
 #   build-info.txt         resolved mesa ref, VERSION, soname, NEEDED entries
 #
 # Usage:
-#   ANDROID_NDK_HOME=/opt/android-ndk-r27c MESA_REF=main ./tools/turnip/build_turnip.sh
+#   ANDROID_NDK_HOME=/opt/android-ndk-r27c MESA_VERSION=26.3.3 ./tools/turnip/build_turnip.sh
 #
-# NOTE: MESA_REF=main tracks Mesa development. Once a build is known good, pin the
-# ref in .github/workflows/turnip.yml so the driver becomes reproducible.
+# Source: official release tarballs from https://archive.mesa3d.org . The GitLab
+# archive endpoint is behind a bot check and returns an HTML page instead of a
+# zip for CI clients (that is how the first attempt failed: "End-of-central-
+# directory signature not found"), so it is not usable here.
 
 set -euo pipefail
 
 : "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to the NDK root}"
-MESA_REF="${MESA_REF:-main}"
+MESA_VERSION="${MESA_VERSION:-26.3.3}"
 API_LEVEL="${API_LEVEL:-33}"
 JOBS="${JOBS:-$(nproc)}"
 WORK_DIR="${WORK_DIR:-$PWD/turnip_work}"
@@ -51,16 +53,13 @@ mkdir -p "$WORK_DIR" "$OUT_DIR"
 # ---------------------------------------------------------------------------
 # 1. Mesa source
 # ---------------------------------------------------------------------------
-log "Fetching Mesa ($MESA_REF)"
-curl -fL --retry 3 --retry-delay 5 -o "$WORK_DIR/mesa.zip" \
-  "https://gitlab.freedesktop.org/mesa/mesa/-/archive/${MESA_REF}/mesa-${MESA_REF}.zip"
-unzip -q "$WORK_DIR/mesa.zip" -d "$WORK_DIR"
-# The archive's top directory name depends on the ref (mesa-main, mesa-mesa-25.2.0, ...).
-MESA_VERSION_DIR="$(find "$WORK_DIR" -maxdepth 1 -type d -name 'mesa-*' ! -name 'mesa-src' | head -1)"
-[ -n "$MESA_VERSION_DIR" ] || die "could not locate the extracted Mesa source"
-mv "$MESA_VERSION_DIR" "$SRC_DIR"
-MESA_VERSION="$(cat "$SRC_DIR/VERSION")"
-log "Mesa version: $MESA_VERSION"
+log "Fetching Mesa $MESA_VERSION"
+curl -fL --retry 3 --retry-delay 5 -o "$WORK_DIR/mesa.tar.xz" \
+  "https://archive.mesa3d.org/mesa-${MESA_VERSION}.tar.xz"
+tar -xJf "$WORK_DIR/mesa.tar.xz" -C "$WORK_DIR"
+[ -d "$WORK_DIR/mesa-$MESA_VERSION" ] || die "unexpected tarball layout for mesa-$MESA_VERSION"
+mv "$WORK_DIR/mesa-$MESA_VERSION" "$SRC_DIR"
+log "Mesa version: $(cat "$SRC_DIR/VERSION")"
 
 # ---------------------------------------------------------------------------
 # 2. Meson cross file (NDK clang, bionic).
@@ -130,14 +129,13 @@ patchelf --set-soname vulkan.turnip.so "$WORK_DIR/vulkan.turnip.so"
 
 log "Driver details"
 {
-  echo "mesa_ref=$MESA_REF"
   echo "mesa_version=$MESA_VERSION"
   echo "api_level=$API_LEVEL"
   echo "ndk=$ANDROID_NDK_HOME"
   echo "size=$(stat -c %s "$WORK_DIR/vulkan.turnip.so")"
   echo "--- readelf -h ---"
   readelf -h "$WORK_DIR/vulkan.turnip.so"
-  echo "--- dynamik ---"
+  echo "--- dynamic section ---"
   readelf -d "$WORK_DIR/vulkan.turnip.so"
 } >"$OUT_DIR/build-info.txt" 2>&1
 tail -n 20 "$OUT_DIR/build-info.txt"

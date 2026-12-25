@@ -12,10 +12,10 @@ name: Turnip (Mesa) for Adreno 640
 on:
   workflow_dispatch:
     inputs:
-      mesa_ref:
-        description: 'Mesa git ref (branch or tag) to build'
+      mesa_version:
+        description: 'Mesa release to build (see https://archive.mesa3d.org/)'
         required: false
-        default: 'main'
+        default: '26.3.3'
   push:
     paths:
       - 'tools/turnip/**'
@@ -40,7 +40,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential ninja-build pkg-config zip unzip curl ca-certificates \
             python3 python3-pip python3-mako python3-yaml python3-packaging \
-            bison flex patchelf zlib1g-dev libzstd-dev
+            bison flex patchelf xz-utils zlib1g-dev libzstd-dev
           # Ubuntu's meson is older than what current Mesa requires.
           python3 -m pip install --break-system-packages --upgrade meson
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -57,7 +57,7 @@ jobs:
         # GitHub blob storage, which is not always reachable from here.
         run: |
           set +e
-          MESA_REF="${{ github.event.inputs.mesa_ref || 'main' }}" \
+          MESA_VERSION="${{ github.event.inputs.mesa_version || '26.3.3' }}" \
           API_LEVEL="$API_LEVEL" ANDROID_NDK_HOME="$ANDROID_NDK_HOME" \
             bash tools/turnip/build_turnip.sh > /tmp/turnip.log 2>&1
           rc=$?
