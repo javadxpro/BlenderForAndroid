@@ -12,10 +12,12 @@ name: Android Build
 #   - `blender`    : cross-compiles Blender itself to an ARM64 ELF plus the
 #                    native host tools. Long (hours).
 
+# `workflow_dispatch` needs Actions:write, which not every automation token has,
+# so the workflow also runs on every push. `probe-apk` is cheap (~15 min) and
+# gives immediate feedback on the app layer; `blender` is the long job.
 on:
   workflow_dispatch:
   push:
-    branches: [main]
 
 env:
   # Blender upstream commit this port is based on.
