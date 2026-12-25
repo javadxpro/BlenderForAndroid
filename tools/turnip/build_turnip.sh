@@ -102,13 +102,24 @@ strip = 'strip'
 EOF
 
 # ---------------------------------------------------------------------------
-# 3. Configure + build. Only Turnip: no gallium drivers, no EGL/GLX/GBM, so the
-#    build stays small and fast (a few minutes on a 4-core runner).
+# 3. Configure + build.
+#
+# --wrap-mode=nofallback: in Mesa 26.3.x src/freedreno/meson.build resolves
+# libarchive/libxml2 unconditionally (for the afuc/crashdec tools) and falls back
+# to subprojects/libarchive, whose build we do not need and which cannot find
+# bionic-side openssl. Mesa main already guards this behind the tools option
+# (upstream commit b919d7741c "freedreno/meson: only look up libarchive and
+# libxml2 for freedreno tools"); with no fallback the dependency is simply
+# reported missing and the optional tooling is skipped.
+#
+# Only Turnip: no gallium drivers, no EGL/GLX/GBM, so the build stays small and
+# fast (a few minutes on a 4-core runner).
 # ---------------------------------------------------------------------------
 log "meson setup"
 cd "$SRC_DIR"
 meson setup "$BUILD_DIR" \
   --cross-file "$WORK_DIR/android-aarch64.txt" \
+  --wrap-mode=nofallback \
   --native-file "$WORK_DIR/native.txt" \
   -Doptimization=2 -Ddebug=false -Db_ndebug=true -Dstrip=true \
   -Dplatforms=android -Dplatform-sdk-version="$API_LEVEL" -Dandroid-stub=true \
