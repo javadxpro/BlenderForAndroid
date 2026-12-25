@@ -26,7 +26,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 360
     steps:
       - name: Checkout this repo (patch + port files)
         uses: actions/checkout@v4
@@ -36,7 +36,7 @@ jobs:
           echo "DEBIAN_FRONTEND=noninteractive" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential g++-14 gcc-14 cmake ninja-build pkg-config \
+            build-essential g++-14 gcc-14 cmake ninja-build pkg-config ccache \
             git ca-certificates unzip automake autoconf autoconf-archive libtool \
             python3 bison flex \
             libx11-dev libxcb1-dev libxrandr-dev \
@@ -58,19 +58,37 @@ jobs:
 
       - name: Apply Android port
         run: |
+          # `--check` first: fail fast with a clear message when BLENDER_COMMIT
+          # and the patch have drifted apart.
+          git -C blender apply --check --whitespace=nowarn "$GITHUB_WORKSPACE/port/blender_android.patch"
           git -C blender apply --whitespace=nowarn "$GITHUB_WORKSPACE/port/blender_android.patch"
           cp -v "$GITHUB_WORKSPACE"/port/platform_android.cmake \
                 blender/build_files/cmake/platform/platform_android.cmake
           cp -v "$GITHUB_WORKSPACE"/port/GHOST_ContextSDL_EGL.cc \
                 "$GITHUB_WORKSPACE"/port/GHOST_ContextSDL_EGL.hh \
                 blender/intern/ghost/intern/
-          # Blender's build system invokes these scripts directly as commands
-          # (e.g. discover_nodes.py) during cross-compilation; ensure they are
-          # executable (the sparse clone may not carry the +x bit).
-          find blender/source -name "*.py" -exec chmod +x {} \;
 
       - name: Clone vcpkg
         run: git clone --depth=1 https://github.com/microsoft/vcpkg.git /opt/vcpkg
+
+      - name: Configure vcpkg binary cache
+        # vcpkg builds ~14 dependencies twice (host + Android). Without a binary
+        # cache every run rebuilds OpenEXR/OpenImageIO/OpenColorIO/... from
+        # source, which does not fit in a 6h job on a 2-core runner.
+        run: |
+          mkdir -p "$HOME/.cache/vcpkg-cache"
+          echo "VCPKG_BINARY_SOURCES=clear;files,$HOME/.cache/vcpkg-cache,readwrite" >> "$GITHUB_ENV"
+
+      - name: Restore ccache / vcpkg caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ccache
+            ~/.cache/vcpkg-cache
+          key: blender-android-${{ hashFiles('.github/workflows/android.yml') }}-${{ env.BLENDER_COMMIT }}
+          restore-keys: |
+            blender-android-${{ hashFiles('.github/workflows/android.yml') }}-
+            blender-android-
 
       - name: Bootstrap vcpkg
         run: /opt/vcpkg/bootstrap-vcpkg.sh -disableMetrics
@@ -115,6 +133,8 @@ jobs:
         run: |
           cmake -S blender -B build-host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_PREFIX_PATH="/opt/vcpkg/installed/${{ env.HOST_TRIPLET }}" \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,/opt/vcpkg/installed/${{ env.HOST_TRIPLET }}/lib" \
             -DWITH_PYTHON=OFF -DWITH_PYTHON_INSTALL=OFF \
@@ -148,6 +168,8 @@ jobs:
         run: |
           cmake -S blender -B build-android -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_SYSTEM_NAME=Android \
             -DCMAKE_ANDROID_NDK="$ANDROID_NDK_HOME" \
             -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a \
@@ -177,3 +199,6 @@ jobs:
           path: |
             build-android/bin/*
             build-android/source/creator/*
+            # Shared deps required to actually run the ELF on a device
+            # (e.g. `adb push` to /data/local/tmp on a rooted phone).
+            /opt/vcpkg/installed/arm64-android/lib/*.so

@@ -20,7 +20,11 @@
 #   cmake --build build_android
 
 # Android minimum API level.
-if(CMAKE_ANDROID_API LESS 26)
+# NOTE: the `DEFINED` guard matters. When the API level is only passed through
+# the legacy NDK variables (`ANDROID_PLATFORM=android-33`), `CMAKE_ANDROID_API`
+# can be empty, and CMake compares a non-numeric/empty value as 0 for `LESS`,
+# which would wrongly trigger the error below.
+if(DEFINED CMAKE_ANDROID_API AND CMAKE_ANDROID_API LESS 26)
   message(FATAL_ERROR "Android API level 26 (Android 8.0) or higher is required.")
 endif()
 
@@ -112,6 +116,41 @@ set(WITH_HEADLESS OFF CACHE BOOL "" FORCE)
 #   ninja -C D:\blender\build_windows datatoc makesdna makesrna shader_tool
 set(BLENDER_HOST_TOOLS_DIR "" CACHE STRING "Directory of natively built Blender host tools (datatoc, makesdna, makesrna, shader_tool).")
 
+# Android has no "native" build: every executable produced by this build tree is
+# an Android ELF and cannot be executed on the build host. Fail early with an
+# actionable message instead of letting the build die much later inside a custom
+# command (the symptom is a bare "Exec format error" from `datatoc`/`makesdna`).
+if(NOT BLENDER_HOST_TOOLS_DIR)
+  message(FATAL_ERROR
+    "BLENDER_HOST_TOOLS_DIR is not set. Building for Android requires natively "
+    "built host tools (datatoc, makesdna, makesrna, shader_tool) because the "
+    "cross-compiled ones cannot run on the build machine.\n"
+    "Build them first, e.g.:\n"
+    "  cmake -S blender -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release \\\n"
+    "        -DWITH_PYTHON=OFF -DWITH_CYCLES=OFF ...\n"
+    "  ninja -C build-host datatoc makesdna makesrna shader_tool\n"
+    "then configure the Android build with "
+    "-DBLENDER_HOST_TOOLS_DIR=<abs-path-to>/build-host/bin")
+endif()
+
+# --------------------------------------------------------------------------
+# Build-time Python interpreter.
+# `platform_unix.cmake` only sets `PYTHON_EXECUTABLE` in the `else()` branch of
+# `if(WITH_PYTHON)`. Android always builds without the Python API, yet Blender's
+# custom commands still invoke `.py` generators through `${PYTHON_EXECUTABLE}`
+# (discover_nodes.py, generate_datamodels.py, ...). Leaving it unset makes the
+# commands run the script file directly, which only works by accident on Linux
+# (via the shebang) and fails outright on Windows.
+if(NOT WITH_PYTHON AND NOT PYTHON_EXECUTABLE)
+  find_program(PYTHON_EXECUTABLE NAMES python3 python)
+  if(NOT PYTHON_EXECUTABLE)
+    message(FATAL_ERROR
+      "A Python 3 interpreter is required at build time to run Blender's "
+      "code-generation scripts (WITH_PYTHON=OFF builds still need it).")
+  endif()
+  message(STATUS "Build-time Python interpreter: ${PYTHON_EXECUTABLE}")
+endif()
+
 # Create a native tool target for the code-generation executables
 # (`makesdna`, `makesrna`, `datatoc`, `shader_tool` refer to themselves in
 # add_custom_command via $<TARGET_FILE:...>). When cross-compiling for Android
@@ -184,13 +223,7 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
 # SDL3 can be built as part of the dependency build or provided externally.
 # Example: use vcpkg or build SDL3 with Android NDK separately.
 if(NOT TARGET SDL3::SDL3)
-  find_package(SDL3 CONFIG QUIET)
-  if(NOT SDL3_FOUND)
-    message(STATUS
-      "SDL3 not found via find_package. "
-      "Set SDL3_DIR to the SDL3 CMake config directory."
-    )
-  endif()
+  find_package(SDL3 CONFIG REQUIRED)
 endif()
 
 # --------------------------------------------------------------------------

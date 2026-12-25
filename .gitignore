@@ -1,0 +1,26 @@
+# Local Blender source checkout used by CI / local builds.
+/blender/
+
+# Build trees (host tools, Android cross-build, local experiments).
+/build-host/
+/build-android/
+/build_*/
+
+# CMake / IDE leftovers
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+cmake-build-*/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# vcpkg caches
+/vcpkg-cache/
+*.zip
+
+# OS noise
+.DS_Store
+Thumbs.db

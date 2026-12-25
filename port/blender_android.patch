@@ -182,8 +182,8 @@ index 72db0c22..ad6802ae 100644
 +            nullptr, /* Offscreen: 1x1 PBuffer surface. */
 +            3,
 +            minor,
-+            GHOST_OPENGL_SDL_CONTEXT_FLAGS,
-+            GHOST_OPENGL_SDL_RESET_NOTIFICATION_STRATEGY);
++            GHOST_OPENGL_EGL_CONTEXT_FLAGS,
++            GHOST_OPENGL_EGL_RESET_NOTIFICATION_STRATEGY);
 +
 +        if (context->initializeDrawingContext()) {
 +          return context;
@@ -245,8 +245,8 @@ index 6e51b294..dd063a78 100644
 +            sdl_win_,
 +            3,
 +            minor,
-+            GHOST_OPENGL_SDL_CONTEXT_FLAGS,
-+            GHOST_OPENGL_SDL_RESET_NOTIFICATION_STRATEGY);
++            GHOST_OPENGL_EGL_CONTEXT_FLAGS,
++            GHOST_OPENGL_EGL_RESET_NOTIFICATION_STRATEGY);
 +
 +        if (context->initializeDrawingContext()) {
 +          return context;

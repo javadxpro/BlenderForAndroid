@@ -1,0 +1,131 @@
+# Android port roadmap
+
+Target device for bring-up: **Poco X3 Pro** — Snapdragon 860 (SM8150-AC),
+Adreno 640, 8 GB RAM, Android 13 / MIUI 14, **rooted (Magisk)**.
+
+Status of the pinned upstream commit: `be07d99aaed8df8a9b47d73b7726f721b94b74e3`.
+
+---
+
+## 1. What upstream does *not* provide
+
+Checked against the pinned commit (GitHub mirror, file-by-file):
+
+| Question | Finding |
+|---|---|
+| Any `ANativeWindow` usage in Blender? | **None.** Repo-wide code search returns 0 results. |
+| Any `vkCreateAndroidSurfaceKHR` call? | **None.** The symbol only appears inside `extern/volk/volk.c` (the Vulkan loader). `GHOST_ContextVK.cc` only creates Win32 / Xlib / Wayland surfaces. |
+| Android platform CMake file? | Does not exist upstream; this repo adds `platform_android.cmake`. |
+| GLES shader path? | Does not exist. `source/blender/gpu/opengl/gl_shader.cc` hardcodes `"#version 430\n"` (lines 1058, 1105, 1132, 1170). |
+
+So every layer above GHOST (windowing surface, app packaging, GPU backend
+selection, input) has to be added by this port.
+
+## 2. GPU backend: the decision that drives everything
+
+Two candidate backends, both verified against the pinned sources.
+
+### Route A — keep the OpenGL backend, run it on **Zink + Turnip** (Mesa)
+
+Blender's GL backend needs desktop **OpenGL 4.3** and compiles desktop GLSL 4.30.
+Android has no desktop GL, but Mesa on Adreno can provide it:
+
+- **Turnip** = Mesa's open-source Vulkan driver for Adreno (`a6xx`), supports
+  Vulkan 1.3/1.4 on Adreno 640.
+- **Zink** = Mesa's OpenGL-on-Vulkan driver; exposes GL 4.6 on top of Turnip.
+
+No GPU-module code changes: `GHOST_ContextEGL` already does everything through
+libepoxy/EGL, so shipping Mesa's `libEGL`/`libGLESv2` (Android EGL platform) and
+pointing the loader at them is enough. Requires the driver to be reachable
+(easy: the device is rooted — install as a Magisk module / `/vendor/etc/...`,
+or bundle app-local and set env vars).
+
+### Route B — native Vulkan backend
+
+Blender's Vulkan backend requirements, read from `gpu/vulkan/vk_backend.cc`:
+
+- `VkApplicationInfo::apiVersion = VK_API_VERSION_1_2` (line 258)
+- required device features: `timelineSemaphore` (1.2), `bufferDeviceAddress` (1.2),
+  `shaderDrawParameters` (1.1), plus earlier core features (lines 183–193)
+- required device extensions: `VK_KHR_swapchain`, `VK_KHR_dynamic_rendering` (lines 203–210)
+
+**The stock Qualcomm driver on Adreno 640 exposes Vulkan 1.1.x**, so it fails the
+`timelineSemaphore` / `bufferDeviceAddress` checks and Blender refuses to start.
+Route B therefore also depends on **Turnip** — with the Vulkan path the port must
+additionally implement Android surface creation (`vkCreateAndroidSurfaceKHR` over
+the `ANativeWindow` that SDL hands us) and harden the backend against Turnip quirks.
+
+### Recommendation
+
+Do **Route A first**: it needs an APK shell plus a Mesa/Turnip package, but *zero*
+changes to Blender's GPU module. Route B is the long-term "proper" path (no
+translation layer in between) and is worth doing once the app boots — the two
+share all the packaging and input work, so A does not block B.
+
+Do **not** plan on porting the shaders to GLES 3.2: it is a repo-wide GLSL rewrite
+plus capability rework, strictly more work than either route above.
+
+## 3. Milestones
+
+### M0 — trustworthy build pipeline (done in this branch)
+- Patch is verified to apply cleanly to the pinned commit, and CI runs
+  `git apply --check` before applying, so `BLENDER_COMMIT` drift fails in seconds.
+- `BLENDER_HOST_TOOLS_DIR` is now mandatory on Android (fails early instead of
+  dying later inside a custom command).
+- Build-time `PYTHON_EXECUTABLE` is discovered (previously missing entirely for
+  Android; the previous `chmod +x` workaround is gone).
+- vcpkg binary cache + ccache + 6h timeout, so the job can actually finish.
+
+### M1 — APK shell that proves the pipeline (next)
+Goal: an installable debug APK that opens a window and clears it to a colour via
+GLES + EGL, *before* any Blender code is involved. Everything the Blender app will
+need is exercised here: ABI, SDL3 + `SDLActivity`, EGL surface lifecycle, Gradle,
+artifact upload.
+
+Tasks:
+- `android/` Gradle project: `settings.gradle.kts`, `app/build.gradle.kts`,
+  `AndroidManifest.xml`, `res/values/strings.xml`, `MainActivity`
+  (`org.libsdl.app.SDLActivity` subclass), `minSdk 26`, `targetSdk 33`,
+  `abiFilters += "arm64-v8a"`, `extractNativeLibs` / `useLegacyPackaging` as needed.
+- Vendor SDL's `SDLActivity.java` (from the `libsdl-org/SDL` release matching the
+  vcpkg port) + `libmain.so` glue.
+- `android/app/src/main/cpp/CMakeLists.txt`: tiny `libmain.so` that includes
+  `<SDL3/SDL_main.h>` and draws a triangle / clears the screen.
+- CI: `actions/setup-java` + Android SDK, `./gradlew assembleDebug`, upload APK.
+
+### M2 — Blender boots inside the APK (no GPU yet)
+- Build Blender as a **shared library** (the `blender` executable target must become
+  a `.so` with an entry point callable from JNI, or be launched as a separate
+  process from the app; decision recorded when M1 is green).
+- `SDL_main` entry: `source/creator/creator.cc` currently has a plain
+  `int main(...)`; the Android build needs `<SDL3/SDL_main.h>` and a JNI bridge.
+- Smoke test without any GPU: `adb shell` run with `--version` / `-b` (background
+  mode) and check the log for `makesdna`/datafile load errors.
+
+### M3 — Route A: Mesa (Turnip + Zink) and a real viewport
+- Cross-compile Mesa for Android (`gallium` drivers `freedreno` + `zink`,
+  `libEGL`/`libGLESv2` for the Android EGL platform) or package prebuilt Turnip.
+- Ship/patch in the driver, set `MESA_LOADER_DRIVER_OVERRIDE=zink`,
+  `GALLIUM_DRIVER=zink`, Vulkan ICD selection; verify GL version string ≥ 4.3.
+- First real Blender window: splash screen, default cube, outliner.
+
+### M4 — make it usable on a phone
+- Touch → mouse emulation (tap/drag/pinch), soft keyboard, UI scale
+  (`--ui-scale`), tablet-friendly workspaces.
+- Surface loss / pause-resume: `ANativeWindow` is invalidated on background;
+  recreate the EGL surface and re-init GHOST without tearing down Blender.
+- Thermal/battery: MIUI 14 kills long sessions — document "no restrictions"
+  battery setting and RAM lock.
+
+### M5 — performance & packaging
+- Turnip tuning, resolution scaling, disable overlays by default, Cycles CPU
+  preset for 8 cores, release APK with signing, artifact size trimming.
+
+## 4. Device notes (Poco X3 Pro)
+
+- `arm64-v8a` only; `minSdk 26` is fine (device is API 33).
+- Root helps a lot: system-wide Turnip (Magisk module or `/vendor/etc/vulkan/icd.d`),
+  and `setprop wrap.<package>` (Android 11+ supports `wrap.` for debuggable apps)
+  to inject Mesa env vars into the app process.
+- Adreno 640 + 8 GB: EEVEE-class GPU work will be slow even with Zink; the
+  realistic workflows are modelling/prep on device and Cycles CPU renders.
