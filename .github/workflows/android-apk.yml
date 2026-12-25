@@ -135,7 +135,19 @@ jobs:
             tar -xzf /tmp/turnip-driver.tar.gz -C /tmp/turnip-driver
             cp /tmp/turnip-driver/vulkan.turnip.so \
                android/app/src/main/jniLibs/arm64-v8a/libvulkan_turnip.so
-            sha256sum android/app/src/main/jniLibs/arm64-v8a/libvulkan_turnip.so
+            # The driver needs AOSP-private libraries (libhardware.so, ...) that an
+            # app namespace cannot reach; mesa's stub builds go next to it so the
+            # app-side dlopen resolves them from nativeLibraryDir.
+            if compgen -G "/tmp/turnip-driver/deps/*.so" > /dev/null; then
+              cp /tmp/turnip-driver/deps/*.so android/app/src/main/jniLibs/arm64-v8a/
+            else
+              echo "::warning::Turnip tarball has no deps/ (stub libraries) — app-side dlopen will fail on libhardware.so"
+            fi
+            ls -la android/app/src/main/jniLibs/arm64-v8a/
+            sha256sum android/app/src/main/jniLibs/arm64-v8a/*.so
+            echo "--- DT_NEEDED of the bundled driver ---"
+            readelf -d android/app/src/main/jniLibs/arm64-v8a/libvulkan_turnip.so \
+              | grep NEEDED || true
             echo "::notice::Bundled Turnip from ${URL}"
           else
             # Not fatal on purpose: the probe logs "not bundled" and keeps using

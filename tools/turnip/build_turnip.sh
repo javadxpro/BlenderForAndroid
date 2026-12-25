@@ -144,6 +144,43 @@ cp "$DRIVER_SO" "$WORK_DIR/vulkan.turnip.so"
 # file a matching soname so the linker namespace report stays readable.
 patchelf --set-soname vulkan.turnip.so "$WORK_DIR/vulkan.turnip.so"
 
+# ---------------------------------------------------------------------------
+# Non-public dependencies.
+#
+# `platforms=android` + `android-stub=true` leaves the driver with DT_NEEDED
+# entries on AOSP-private libraries (libhardware, libcutils, ...). Inside the
+# *system* namespace those resolve on any device (which is why the Magisk module
+# works), but an app may only access NDK public libraries, so a driver bundled in
+# an APK fails with: library "libhardware.so" not found. Ship mesa's own stub
+# build alongside the driver and the app-side dlopen resolves them from
+# nativeLibraryDir (the app namespace search path).
+log "Collecting non-public dependencies"
+NEEDED_LIST=$(readelf -d "$WORK_DIR/vulkan.turnip.so" \
+  | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
+DEPS_DIR="$WORK_DIR/deps"
+mkdir -p "$DEPS_DIR"
+MISSING_DEPS=""
+for lib in $NEEDED_LIST; do
+  case "$lib" in
+    # Public NDK / bionic libraries: always reachable from an app.
+    libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libnativewindow.so|libz.so|\
+    libvulkan.so|libEGL.so|libGLESv2.so|libjnigraphics.so)
+      continue
+      ;;
+  esac
+  found=$(find "$BUILD_DIR" -type f -name "$lib" | head -1)
+  if [ -n "$found" ]; then
+    cp "$found" "$DEPS_DIR/$lib"
+    log "  bundled stub: $lib"
+  else
+    MISSING_DEPS="$MISSING_DEPS $lib"
+    log "  !! no stub found for: $lib"
+  fi
+done
+if [ -n "$MISSING_DEPS" ]; then
+  log "WARNING: unresolved non-public dependencies:$MISSING_DEPS"
+fi
+
 log "Driver details"
 {
   echo "mesa_version=$MESA_VERSION"
@@ -154,6 +191,8 @@ log "Driver details"
   readelf -h "$WORK_DIR/vulkan.turnip.so"
   echo "--- dynamic section ---"
   readelf -d "$WORK_DIR/vulkan.turnip.so"
+  echo "--- bundled stubs (app-scoped loading) ---"
+  ls -l "$DEPS_DIR" 2>/dev/null
 } >"$OUT_DIR/build-info.txt" 2>&1
 tail -n 20 "$OUT_DIR/build-info.txt"
 
@@ -236,7 +275,30 @@ cat >"$WORK_DIR/raw/meta.json" <<EOF
   "libraryName": "vulkan.turnip.so"
 }
 EOF
+mkdir -p "$WORK_DIR/raw/deps"
+if [ -d "$DEPS_DIR" ]; then
+  cp "$DEPS_DIR"/*.so "$WORK_DIR/raw/deps/" 2>/dev/null || true
+fi
 tar -C "$WORK_DIR/raw" -czf "$OUT_DIR/turnip-aarch64.tar.gz" .
+
+# Release notes are generated here so the driver's own facts (version, DT_NEEDED,
+# bundled stubs) are readable through the releases API, not locked inside a job log.
+{
+  echo "Mesa freedreno Vulkan driver (Turnip) cross-built for Android/arm64 (kgsl),"
+  echo "plus the Magisk module for a system-wide ICD swap."
+  echo
+  echo "- Mesa \`$MESA_VERSION\`, API level $API_LEVEL, NDK \`$(basename "$ANDROID_NDK_HOME")\`"
+  echo "- \`DT_NEEDED\`: \`$(echo $NEEDED_LIST | tr ' ' ',') \`"
+  echo "- bundled stubs: \`$(ls "$DEPS_DIR" 2>/dev/null | tr '\n' ' ')\`"
+  echo
+  echo "**App-scoped use (no root):** the driver needs AOSP-private libraries"
+  echo "(e.g. \`libhardware.so\`) that an app namespace cannot reach, so"
+  echo "\`turnip-aarch64.tar.gz\` ships mesa's stub builds in \`deps/\` — put them"
+  echo "next to \`libvulkan_turnip.so\` in the APK's jniLibs and \`dlopen\` resolves."
+  echo
+  echo "**System-wide use (root):** \`turnip-magisk.zip\`; Magisk overlays"
+  echo "/vendor, installs \`vulkan.turnip.so\` and sets \`ro.hardware.vulkan=turnip\`."
+} >"$OUT_DIR/release-body.md"
 
 log "Done"
 ls -l "$OUT_DIR"
