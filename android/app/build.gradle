@@ -19,8 +19,26 @@ android {
 
     // Reuse the NDK the rest of the port uses (ANDROID_NDK_HOME) instead of
     // requiring one specific revision to be installed inside the Android SDK.
+    // `ndkVersion` has to be stated as well and must agree with the path:
+    // AGP validates both (CXX1100) and otherwise falls back to its own default
+    // revision, which is not the NDK this port builds with.
     def ndkHome = System.getenv('ANDROID_NDK_HOME') ?: project.findProperty('ndkPath')
     if (ndkHome) {
+        def ndkRevision = null
+        def sourceProperties = file("${ndkHome}/source.properties")
+        if (sourceProperties.exists()) {
+            sourceProperties.eachLine { line ->
+                def matcher = line =~ /^\s*Pkg\.Revision\s*=\s*(.+)\s*$/
+                if (matcher.matches()) {
+                    ndkRevision = matcher.group(1).trim()
+                }
+            }
+        }
+        if (ndkRevision == null) {
+            throw new GradleException("Could not read Pkg.Revision from ${sourceProperties}")
+        }
+        logger.lifecycle("Using NDK ${ndkRevision} at ${ndkHome}")
+        ndkVersion ndkRevision
         ndkPath ndkHome
     }
 
