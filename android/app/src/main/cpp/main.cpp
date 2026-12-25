@@ -223,6 +223,16 @@ void log_vulkan_info()
     return;
   }
 
+  /* Vulkan 1.1/1.2 entry points are absent from the libvulkan stub of older
+   * platform levels (1.1 symbols appear with API 28), so resolve them at runtime
+   * instead of linking against them directly. */
+  auto pfn_get_physical_device_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+      vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
+  if (pfn_get_physical_device_features2 == nullptr) {
+    pfn_get_physical_device_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2KHR"));
+  }
+
   uint32_t device_count = 0;
   vkEnumeratePhysicalDevices(instance, &device_count, nullptr);
   LOGI("Vulkan physical devices: %u", device_count);
@@ -255,7 +265,12 @@ void log_vulkan_info()
     features_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features_2.pNext = &features_11;
     features_11.pNext = (props.apiVersion >= VK_API_VERSION_1_2) ? &features_12 : nullptr;
-    vkGetPhysicalDeviceFeatures2(device, &features_2);
+    if (pfn_get_physical_device_features2 == nullptr) {
+      LOGI("[%u] vkGetPhysicalDeviceFeatures2 unavailable: cannot query features", i);
+    }
+    else {
+      pfn_get_physical_device_features2(device, &features_2);
+    }
 
     const bool has_swapchain = device_has_extension(device, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     const bool has_dynamic_rendering = device_has_extension(device, "VK_KHR_dynamic_rendering");
@@ -267,7 +282,9 @@ void log_vulkan_info()
       VkPhysicalDeviceFeatures2 query{};
       query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
       query.pNext = &dynamic_features;
-      vkGetPhysicalDeviceFeatures2(device, &query);
+      if (pfn_get_physical_device_features2 != nullptr) {
+        pfn_get_physical_device_features2(device, &query);
+      }
       dynamic_rendering_feature = dynamic_features.dynamicRendering == VK_TRUE;
     }
 #endif
