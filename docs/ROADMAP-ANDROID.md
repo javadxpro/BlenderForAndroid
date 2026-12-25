@@ -102,6 +102,62 @@ checks (`timelineSemaphore`, `bufferDeviceAddress`, `shaderDrawParameters`,
 `VK_KHR_swapchain`, `VK_KHR_dynamic_rendering`) and a one-line verdict — re-run it
 after installing Turnip to confirm the gate flips to `YES`.
 
+### Measured, probe v2 (the gate, in numbers)
+
+Everything above was confirmed by measurement instead of inference — this is the
+verbatim verdict block from `blender-android-m1-probe.apk` (tag `m1-probe`) after
+the v2 instrumentation:
+
+```
+probe starting (SDL 3.4.22)
+Vulkan loader: 1.3.0
+Vulkan physical devices: 1
+[0] Adreno (TM) 640 | device api 1.1.128 | driver 0x801f6000 | type 1
+[0] features: timelineSemaphore=0 bufferDeviceAddress=0 shaderDrawParameters=1
+[0] extensions: swapchain=1 dynamic_rendering=0 (feature=0)
+[0] Blender Vulkan backend usable here: NO
+SDL video driver: android
+ANativeWindow = 0xb400007a985c5010
+EGL 1.5 | GL_VENDOR = Qualcomm | GL_RENDERER = Adreno (TM) 640
+GL_VERSION = OpenGL ES 3.2 V@0502.0 | GLSL_VERSION = OpenGL ES GLSL ES 3.20
+Blender GL backend (needs desktop GL 4.3 / GLSL 4.30): NOT available
+pixel size changed: 1080x2189
+eglSwapBuffers failed: 0x300d — recreating the surface      (<- handled)
+```
+
+So the *loader* is new (1.3.0) but the *ICD* is the 2021 Qualcomm one at API
+1.1.128. Both routes are blocked on the same single item: a modern Vulkan ICD on
+this GPU. Not a Blender problem, not a build problem.
+
+## 2c. Turnip: the one dependency everything else waits on
+
+`tools/turnip/build_turnip.sh` + `.github/workflows/turnip.yml` cross-build Mesa's
+freedreno Vulkan driver for Android/arm64 (kgsl backend) with the NDK, and publish
+`turnip-magisk.zip` (release tag `turnip`).
+
+How Android accepts a driver at all — this is why the obvious approach is wrong:
+
+- The Android Vulkan loader has **no** `VK_ICD_FILENAMES` / `VK_DRIVER_FILES`
+  support for apps; it always calls `hw_get_module("vulkan")`, i.e. it dlopens
+  `/vendor/lib64/hw/vulkan.<ro.hardware.vulkan>.so`. Those are system paths, so
+  normally nothing user-installable can change them
+  ([Khronos loader docs](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md)).
+- A Magisk module *can*, because Magisk overlays `/vendor`: ship
+  `system/vendor/lib64/hw/vulkan.turnip.so` and `resetprop ro.hardware.vulkan turnip`.
+  Root is therefore not a convenience here, it is the mechanism.
+- The alternative (no root, per-process) is `libadrenotools`-style hooking, which
+  only works for apps that own their Vulkan entry point. Blender links the NDK
+  Vulkan stub against the *system* loader, so it cannot pick a private ICD without
+  a linker-namespace hook. Keep it as a later nicety, not the plan.
+- Consequence for Route B: `GHOST_ContextVK.cc` upstream only implements Win32,
+  Xlib, Wayland and Metal surfaces (`GHOST_ContextVK.cc` @ `be07d99`, no
+  `VK_KHR_android_surface` anywhere), so the Vulkan backend needs a new Android
+  surface path. Route A needs zero Blender GPU changes. **Route A stays primary**;
+  B becomes a GHOST patch we can attempt once A boots.
+
+Order of work: Turnip → probe verdict must flip to `YES` on device → only then the
+GL/Zink build of Mesa (gallium `zink` + `libEGL`/`libGLESv2`) matters.
+
 ## 3. Milestones
 
 ### M0 — trustworthy build pipeline (done in this branch)

@@ -1,0 +1,120 @@
+name: Turnip (Mesa) for Adreno 640
+
+# Mesa's freedreno Vulkan driver ("Turnip") cross-built for Android/arm64 (kgsl).
+# Required by this port: the stock Adreno 640 driver on MIUI 14 is Vulkan 1.1
+# (no timeline semaphores / buffer device address / dynamic rendering), which
+# Blender's Vulkan backend refuses, and its GLES 3.2 driver cannot host the GL
+# backend either. See docs/ROADMAP-ANDROID.md §2b/§2c.
+#
+# Deliberately separate from android.yml: this must never queue the multi-hour
+# Blender build, and android.yml's path filter keeps it from doing so.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa git ref (branch or tag) to build'
+        required: false
+        default: 'main'
+  push:
+    paths:
+      - 'tools/turnip/**'
+      - '.github/workflows/turnip.yml'
+
+env:
+  NDK_VERSION: r27c
+  API_LEVEL: '33'
+  ANDROID_NDK_HOME: /opt/android-ndk-r27c
+
+jobs:
+  turnip:
+    name: Build Turnip (kgsl, aarch64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config zip unzip curl ca-certificates \
+            python3 python3-pip python3-mako python3-yaml python3-packaging \
+            bison flex patchelf zlib1g-dev libzstd-dev
+          # Ubuntu's meson is older than what current Mesa requires.
+          python3 -m pip install --break-system-packages --upgrade meson
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Download Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          curl -fL -o /tmp/ndk.zip \
+            "https://dl.google.com/android/repository/android-ndk-${{ env.NDK_VERSION }}-linux.zip"
+          unzip -q /tmp/ndk.zip -d /opt
+          echo "ANDROID_NDK_HOME=/opt/android-ndk-${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Build Turnip
+        # Mirror the interesting lines as annotations: the raw job log lives on
+        # GitHub blob storage, which is not always reachable from here.
+        run: |
+          set +e
+          MESA_REF="${{ github.event.inputs.mesa_ref || 'main' }}" \
+          API_LEVEL="$API_LEVEL" ANDROID_NDK_HOME="$ANDROID_NDK_HOME" \
+            bash tools/turnip/build_turnip.sh > /tmp/turnip.log 2>&1
+          rc=$?
+          tail -n 120 /tmp/turnip.log
+          if [ $rc -ne 0 ]; then
+            echo "::error::turnip build failed (exit ${rc})"
+            ERRORS=$(grep -E "ERROR|error:|FAILED:|not found|No such file|Dependency|undefined reference" \
+              /tmp/turnip.log | tr -d '\r' | head -25 | paste -sd'|' - | cut -c1-1900)
+            echo "::error::${ERRORS}"
+          fi
+          exit $rc
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-logs
+          path: |
+            /tmp/turnip.log
+            turnip_work/mesa-src/build-android-aarch64/meson-logs/meson-log.txt
+          if-no-files-found: warn
+
+      - name: Upload driver artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-aarch64
+          path: |
+            dist/turnip-magisk.zip
+            dist/turnip-magisk.zip.sha256
+            dist/turnip-aarch64.tar.gz
+            dist/build-info.txt
+          if-no-files-found: error
+
+      - name: Publish as release asset
+        # Permanent, login-free download URL for the phone; artifacts need a
+        # GitHub login and expire. Non-fatal so a token hiccup never fails a
+        # good build.
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: turnip
+          name: Turnip (Mesa) for Adreno 640
+          body: |
+            Mesa freedreno Vulkan driver cross-built for Android/arm64 (kgsl),
+            packaged as a Magisk module.
+
+            Install (rooted device, no adb needed):
+              1. Download `turnip-magisk.zip` on the phone.
+              2. Magisk app -> Modules -> Install from storage -> pick the zip.
+              3. Reboot.
+              4. Run the Blender probe APK; the verdict line should read
+                 `Blender Vulkan backend usable here: YES`.
+            To go back to the stock driver: run the module's action script
+            (`/data/adb/modules/blender_turnip/action.sh`) or remove the module.
+          files: |
+            dist/turnip-magisk.zip
+            dist/turnip-magisk.zip.sha256
+            dist/turnip-aarch64.tar.gz
+            dist/build-info.txt
+          prerelease: true
