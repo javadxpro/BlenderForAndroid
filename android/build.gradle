@@ -1,0 +1,22 @@
+// Top-level build file. Mirrors the SDL3 android-project template (3.4.22) so
+// the Java glue in app/src/main/java/org/libsdl/app stays upstream-identical.
+buildscript {
+    repositories {
+        mavenCentral()
+        google()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.9.1'
+    }
+}
+
+allprojects {
+    repositories {
+        mavenCentral()
+        google()
+    }
+}
+
+task clean(type: Delete) {
+    delete rootProject.layout.buildDirectory
+}

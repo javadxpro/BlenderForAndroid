@@ -76,13 +76,20 @@ plus capability rework, strictly more work than either route above.
   Android; the previous `chmod +x` workaround is gone).
 - vcpkg binary cache + ccache + 6h timeout, so the job can actually finish.
 
-### M1 — APK shell that proves the pipeline (next)
+### M1 — APK shell that proves the pipeline (scaffold in tree, CI-untested)
 Goal: an installable debug APK that opens a window and clears it to a colour via
 GLES + EGL, *before* any Blender code is involved. Everything the Blender app will
 need is exercised here: ABI, SDL3 + `SDLActivity`, EGL surface lifecycle, Gradle,
 artifact upload.
 
-Tasks:
+The scaffold now lives in `android/` (Gradle 8.12 / AGP 8.9.1 / `compileSdk 35`,
+`minSdk 26`, `arm64-v8a`), with the Java glue, Gradle wrapper and icons copied
+verbatim from SDL3 `release-3.4.22`, a pinned SDL3 Android build in CI, and a
+`libmain.so` probe that exercises exactly the EGL/`ANativeWindow` path
+`GHOST_ContextSDL_EGL` uses. See `android/README.md`. It has not been run on
+hardware or CI yet — the first CI run is the real test.
+
+Remaining tasks:
 - `android/` Gradle project: `settings.gradle.kts`, `app/build.gradle.kts`,
   `AndroidManifest.xml`, `res/values/strings.xml`, `MainActivity`
   (`org.libsdl.app.SDLActivity` subclass), `minSdk 26`, `targetSdk 33`,

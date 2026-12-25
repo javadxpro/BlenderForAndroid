@@ -18,6 +18,11 @@ env:
   # Blender upstream commit this port is based on.
   BLENDER_COMMIT: be07d99aaed8df8a9b47d73b7726f721b94b74e3
   NDK_VERSION: r27c
+  # SDL3 is built from source for Android (not from vcpkg) so that the
+  # cross-compiled .so and the vendored Java glue in android/ always match this
+  # exact tag. Bump both together.
+  SDL3_TAG: release-3.4.22
+  SDL3_DIR: /opt/sdl3-android
   API_LEVEL: "26"
   # Native deps for the host tools (vcpkg triplet; x64-linux on x86_64 hosts).
   HOST_TRIPLET: x64-linux
@@ -108,7 +113,7 @@ jobs:
           echo "VCPKG_DEFAULT_TRIPLET=${{ env.HOST_TRIPLET }}" >> "$GITHUB_ENV"
           /opt/vcpkg/vcpkg install \
             --triplet ${{ env.HOST_TRIPLET }} \
-            sdl3 libepoxy fmt openexr openimageio opencolorio \
+            libepoxy fmt openexr openimageio opencolorio \
             eigen3 freetype brotli zlib zstd tiff libpng libjpeg-turbo
 
       # Dependencies for the *Android* app (cross-compiled).
@@ -120,8 +125,32 @@ jobs:
         run: |
           /opt/vcpkg/vcpkg install \
             --triplet arm64-android \
-            sdl3 libepoxy fmt openexr openimageio opencolorio \
+            libepoxy fmt openexr openimageio opencolorio \
             eigen3 freetype brotli zlib zstd tiff libpng libjpeg-turbo
+
+      # ------------------------------------------------------------------
+      # Step 0: SDL3 for Android, pinned (must match android/ Java glue)
+      # ------------------------------------------------------------------
+      - name: Build SDL3 for Android (${{ env.SDL3_TAG }})
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          git clone --depth 1 --branch "${{ env.SDL3_TAG }}" \
+            https://github.com/libsdl-org/SDL.git /opt/sdl3-src
+          cmake -S /opt/sdl3-src -B /opt/sdl3-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Android \
+            -DCMAKE_ANDROID_NDK="$ANDROID_NDK_HOME" \
+            -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a \
+            -DCMAKE_ANDROID_API=${{ env.API_LEVEL }} \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-${{ env.API_LEVEL }} \
+            -DCMAKE_INSTALL_PREFIX="$SDL3_DIR" \
+            -DSDL_SHARED=ON -DSDL_STATIC=ON \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF
+          cmake --build /opt/sdl3-build --parallel
+          cmake --install /opt/sdl3-build
+          ls -la "$SDL3_DIR/lib"
 
       # ------------------------------------------------------------------
       # Step 1: build the host tools natively so they can run on this worker
@@ -176,7 +205,7 @@ jobs:
             -DCMAKE_ANDROID_API=${{ env.API_LEVEL }} \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-${{ env.API_LEVEL }} \
-            -DCMAKE_PREFIX_PATH="/opt/vcpkg/installed/arm64-android" \
+            -DCMAKE_PREFIX_PATH="/opt/vcpkg/installed/arm64-android;$SDL3_DIR" \
             -DBLENDER_HOST_TOOLS_DIR="$GITHUB_WORKSPACE/build-host/bin" \
             -DEPOXY_ROOT_DIR="/opt/vcpkg/installed/arm64-android" \
             -DZSTD_ROOT_DIR="/opt/vcpkg/installed/arm64-android" \
@@ -190,6 +219,35 @@ jobs:
 
       - name: Build Android
         run: ninja -C build-android blender
+
+      # ------------------------------------------------------------------
+      # Step 3: M1 probe APK (SDL3 + EGL/GLES surface path, no Blender yet)
+      # ------------------------------------------------------------------
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 cmake;3.22.1'
+
+      - name: Build M1 APK
+        working-directory: android
+        env:
+          SDL3_DIR: ${{ env.SDL3_DIR }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload M1 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-android-m1-apk
+          path: android/app/build/outputs/apk/debug/*.apk
 
       - name: Upload APK / binaries artifact
         uses: actions/upload-artifact@v4

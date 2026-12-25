@@ -1,0 +1,82 @@
+plugins {
+    id 'com.android.application'
+}
+
+// SDL3 is cross-compiled for Android out of band, from a pinned upstream tag
+// (see .github/workflows/android.yml). Point the build at that install prefix
+// either with -Psdl3Dir=... or the SDL3_DIR environment variable.
+def sdl3Dir = project.findProperty('sdl3Dir') ?: System.getenv('SDL3_DIR')
+if (!sdl3Dir) {
+    throw new GradleException(
+        "SDL3_DIR is not set. Cross-compile SDL3 for arm64-android first, then " +
+        "export SDL3_DIR=<install prefix> (it must contain lib/libSDL3.so and " +
+        "lib/cmake/SDL3/SDL3Config.cmake).")
+}
+
+android {
+    namespace "org.blender.android"
+    compileSdk 35
+
+    // Reuse the NDK the rest of the port uses (ANDROID_NDK_HOME) instead of
+    // requiring one specific revision to be installed inside the Android SDK.
+    def ndkHome = System.getenv('ANDROID_NDK_HOME') ?: project.findProperty('ndkPath')
+    if (ndkHome) {
+        ndkPath ndkHome
+    }
+
+    defaultConfig {
+        applicationId "org.blender.android"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "0.1-m1"
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+        externalNativeBuild {
+            cmake {
+                arguments "-DSDL3_DIR=${sdl3Dir}"
+                abiFilters 'arm64-v8a'
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    // SDLActivity loads "libSDL3.so" and "libmain.so" through System.loadLibrary.
+    // Legacy (extracted) packaging is the most portable option while bringing the
+    // port up; revisit when Blender itself is linked in (M2).
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
+    lint {
+        abortOnError = false
+    }
+}
+
+// The APK needs the cross-compiled SDL3 shared library next to libmain.so.
+tasks.register('syncSdl3Libs', Copy) {
+    from("${sdl3Dir}/lib") {
+        include 'libSDL3.so'
+    }
+    into 'src/main/jniLibs/arm64-v8a'
+}
+
+tasks.named('preBuild') {
+    dependsOn 'syncSdl3Libs'
+}

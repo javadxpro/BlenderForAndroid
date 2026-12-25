@@ -24,3 +24,10 @@ __pycache__/
 # OS noise
 .DS_Store
 Thumbs.db
+
+# Android / Gradle
+/android/.gradle/
+/android/local.properties
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/.kotlin/

@@ -4,7 +4,9 @@
 > platform CMake files and CI. It produces an ARM64 ELF today, **not** an APK, and
 > Blender's GPU backend does not run on Android yet (desktop GLSL vs. GLES, see the
 > analysis below). The path from here to an installable, GPU-accelerated app is
-> staged in [docs/ROADMAP-ANDROID.md](docs/ROADMAP-ANDROID.md).
+> staged in [docs/ROADMAP-ANDROID.md](docs/ROADMAP-ANDROID.md). The APK
+> scaffold (M1 probe: SDL3 + EGL/GLES surface path, no Blender yet) is in
+> [`android/`](android/README.md).
 
 Port of Blender to Android (ARM64). Builds on the standard **`ubuntu-24.04`**
 (x86_64) GitHub runner: the Android NDK only ships x86_64 Linux host binaries,
