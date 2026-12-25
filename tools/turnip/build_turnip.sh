@@ -69,6 +69,10 @@ log "Mesa version: $(cat "$SRC_DIR/VERSION")"
 #    libsync, ...) that the Android WSI expects.
 # ---------------------------------------------------------------------------
 log "Writing cross file"
+# An empty PKG_CONFIG_LIBDIR is deliberate: the NDK ships no .pc files, so a
+# scoped pkg-config prevents the cross build from silently picking up host
+# libraries from the runner (the first attempt found the host's zstd that way).
+mkdir -p "$WORK_DIR/empty-pkgconfig"
 cat >"$WORK_DIR/android-aarch64.txt" <<EOF
 [binaries]
 c = '$NDK_BIN/aarch64-linux-android${API_LEVEL}-clang'
@@ -77,7 +81,7 @@ ar = '$NDK_BIN/llvm-ar'
 strip = '$NDK_BIN/llvm-strip'
 c_ld = 'lld'
 cpp_ld = 'lld'
-pkg-config = '/usr/bin/pkg-config'
+pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$WORK_DIR/empty-pkgconfig', '/usr/bin/pkg-config']
 
 [host_machine]
 system = 'android'
@@ -125,6 +129,7 @@ meson setup "$BUILD_DIR" \
   -Dplatforms=android -Dplatform-sdk-version="$API_LEVEL" -Dandroid-stub=true \
   -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dvulkan-beta=true \
   -Dfreedreno-kmds=kgsl \
+  -Dzstd=disabled \
   -Degl=disabled -Dglx=disabled -Dgbm=disabled \
   -Dtools= \
   -Dwerror=false
