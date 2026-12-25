@@ -84,16 +84,35 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # Installed by hand (pinned URL) rather than through a third-party action:
+      # fewer moving parts, and failures are mirrored as annotations, which are
+      # readable through the API even when the raw job log is not.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
         run: |
-          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)"
-          echo "sdkmanager: $SDKMANAGER"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
-          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          set +e
+          {
+            SDK_ROOT="$HOME/android-sdk"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fL -o /tmp/cmdtools.zip \
+              "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            unzip -q -o /tmp/cmdtools.zip -d /tmp/cmdtools
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv /tmp/cmdtools/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            SM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SM" --sdk_root="$SDK_ROOT" --licenses > /dev/null
+            "$SM" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-35" \
+              "build-tools;35.0.0" "cmake;3.22.1"
+            echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "sdk ready at $SDK_ROOT"
+          } > /tmp/sdk.log 2>&1
+          rc=$?
+          tail -n 40 /tmp/sdk.log
+          if [ $rc -ne 0 ]; then
+            grep -i -m 12 -E "error|exception|not found|failed|denied" /tmp/sdk.log \
+              | tr -d '\r' | while IFS= read -r line; do echo "::error::${line}"; done
+          fi
+          exit $rc
 
       - name: Restore Gradle cache
         uses: actions/cache@v4
