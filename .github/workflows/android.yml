@@ -87,7 +87,15 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 cmake;3.22.1'
+          cmdline-tools-version: '20.0'
+
+      - name: Install SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          ls "$ANDROID_HOME/ndk" 2>/dev/null || echo "no NDK inside the SDK (using ndkPath)"
 
       - name: Restore Gradle cache
         uses: actions/cache@v4
@@ -105,7 +113,20 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          echo "SDL3_DIR=$SDL3_DIR ANDROID_NDK_HOME=$ANDROID_NDK_HOME ANDROID_HOME=$ANDROID_HOME"
+          set +e
+          ./gradlew --no-daemon --stacktrace assembleDebug > /tmp/gradle.log 2>&1
+          rc=$?
+          # Always echo the log so it is in the step output, and mirror the
+          # interesting lines as annotations (the job log itself lives on GitHub's
+          # blob storage, annotations are readable through the REST API).
+          tail -n 120 /tmp/gradle.log
+          if [ $rc -ne 0 ]; then
+            grep -m 25 -E "error:|FAILURE|What went wrong|Caused by|Could not|not found|Execution failed" /tmp/gradle.log \
+              | tr -d '\r' | head -25 \
+              | while IFS= read -r line; do echo "::error::${line}"; done
+          fi
+          exit $rc
 
       - name: Upload M1 APK
         uses: actions/upload-artifact@v4

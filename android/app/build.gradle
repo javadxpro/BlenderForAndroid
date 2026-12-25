@@ -55,14 +55,8 @@ android {
         }
     }
 
-    // SDLActivity loads "libSDL3.so" and "libmain.so" through System.loadLibrary.
-    // Legacy (extracted) packaging is the most portable option while bringing the
-    // port up; revisit when Blender itself is linked in (M2).
-    packagingOptions {
-        jniLibs {
-            useLegacyPackaging true
-        }
-    }
+    // Native libs are extracted on install (see android:extractNativeLibs in the
+    // manifest) so SDLActivity's System.loadLibrary / dlopen path always works.
 
     lint {
         abortOnError = false
