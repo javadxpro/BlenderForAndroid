@@ -8,6 +8,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # Also rebuild when the port itself changes, without queueing a multi-hour
+    # job for documentation or APK-only commits.
+    paths:
+      - 'port/**'
+      - '.github/workflows/android.yml'
 
 env:
   # Blender upstream commit this port is based on.
